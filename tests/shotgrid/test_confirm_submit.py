@@ -289,3 +289,115 @@ def test_note_carries_the_task_of_its_version_like_a_native_note() -> None:
     sg = _sg()
     _submit(sg)
     assert "tasks" not in _notes(sg)[0]
+
+
+# ── 2026-11-30 추가: 컨펌 노트 받는 사람 = 그 버전의 Artist ─────────────────────────
+
+_WHALE = {"type": "Group", "id": 1985, "name": "웨일"}
+_KIM = {"type": "HumanUser", "id": 11, "name": "김작가"}
+
+
+def _sg_with_version(user: Any, code: str = "S_A_comp_v001") -> MockShotgun:
+    sg = _sg()
+    sg._add_entity("Group", dict(_WHALE))
+    sg._add_entity("HumanUser", dict(_KIM))
+    sg._add_entity(
+        "Version",
+        {"id": 77, "code": code, "user": user, "entity": {"type": "Shot", "id": 10}},
+    )
+    return sg
+
+
+def test_confirm_note_goes_to_vendor_artist_even_without_assignee() -> None:
+    sg = _sg_with_version(_WHALE)
+    res = _submit(sg, to_version_artist=True, task_assignees=[])
+    assert _notes(sg)[0]["addressings_to"] == [{"type": "Group", "id": 1985}]
+    assert res.recipients == ("웨일",) and res.recipients_source == "artist"
+
+
+def test_confirm_note_inhouse_artist_plus_assignees() -> None:
+    sg = _sg_with_version(_KIM)
+    lee = {"type": "HumanUser", "id": 12, "name": "이작가"}
+    res = _submit(sg, to_version_artist=True, task_assignees=[lee])
+    to = _notes(sg)[0]["addressings_to"]
+    assert to == [{"type": "HumanUser", "id": 11}, {"type": "HumanUser", "id": 12}]
+    assert res.recipients == ("김작가", "이작가")
+
+
+def test_confirm_note_api_artist_falls_back_to_assignees() -> None:
+    sg = _sg_with_version({"type": "ApiUser", "id": 3, "name": "belucaAPI 1.0"})
+    res = _submit(sg, to_version_artist=True, task_assignees=[_KIM])
+    assert _notes(sg)[0]["addressings_to"] == [{"type": "HumanUser", "id": 11}]
+    assert res.recipients_source == "assignees"
+
+
+def test_confirm_note_without_version_uses_assignees() -> None:
+    sg = _sg()
+    res = _submit(sg, version_id=None, to_version_artist=True, task_assignees=[_KIM])
+    assert res.note_ok and res.recipients_source == "assignees"
+
+
+def test_confirm_note_with_nobody_is_still_sent_and_marked_missing() -> None:
+    sg = _sg()
+    res = _submit(sg, to_version_artist=True, task_assignees=[])
+    assert res.note_ok and len(_notes(sg)) == 1
+    assert not _notes(sg)[0].get("addressings_to")
+    assert res.recipients_source == "missing"
+
+
+def test_version_read_failure_does_not_block_the_note(monkeypatch: Any) -> None:
+    sg = _sg_with_version(_WHALE)
+    real_find = sg.find
+
+    def _find(entity: str, filters: Any, fields: Any = None, *a: Any, **k: Any) -> Any:
+        if entity == "Version" and fields == ["user"]:
+            raise RuntimeError("권한 없음")
+        return real_find(entity, filters, fields, *a, **k)
+
+    monkeypatch.setattr(sg, "find", _find)
+    res = _submit(sg, to_version_artist=True, task_assignees=[_KIM])
+    assert res.note_ok and res.recipients_source == "assignees"
+
+
+def test_lut_twin_by_vendor_wins_over_inhouse_lut_uploader() -> None:
+    sg = _sg_with_version(_KIM, code="S_A_comp_v001_lut")  # 노트는 사내 사람이 올린 _lut 에
+    sg._add_entity(
+        "Version",
+        {"id": 78, "code": "S_A_comp_v001", "user": _WHALE, "entity": {"type": "Shot", "id": 10}},
+    )
+    res = _submit(sg, to_version_artist=True, task_assignees=[])
+    assert _notes(sg)[0]["addressings_to"][0] == {"type": "Group", "id": 1985}
+    assert res.recipients[0] == "웨일"
+
+
+def test_retry_and_status_only_do_not_read_artists(monkeypatch: Any) -> None:
+    sg = _sg_with_version(_WHALE)
+    asked: list = []
+    real_find = sg.find
+
+    def _find(entity: str, filters: Any, fields: Any = None, *a: Any, **k: Any) -> Any:
+        if entity == "Version" and fields == ["user"]:
+            asked.append(filters)
+        return real_find(entity, filters, fields, *a, **k)
+
+    monkeypatch.setattr(sg, "find", _find)
+    _submit(sg, existing_note_id=5, to_version_artist=True, task_assignees=[])
+    _submit(sg, content=" ", to_version_artist=True, task_assignees=[])
+    assert asked == [] and _notes(sg) == []
+
+
+def test_default_keeps_old_assignee_recipients() -> None:
+    sg = _sg_with_version(_WHALE)
+    res = _submit(sg, addressings_to=[{"type": "HumanUser", "id": 11}])
+    assert _notes(sg)[0]["addressings_to"] == [{"type": "HumanUser", "id": 11}]
+    assert res.recipients == () and res.recipients_source == ""
+
+
+def test_guide_style_call_has_no_to_and_no_copied_cc() -> None:
+    sg = _sg()
+    _submit(sg, addressings_to=None, addressings_cc=None, status_code="")
+    note = _notes(sg)[0]
+    assert not note.get("addressings_to") and not note.get("addressings_cc")
+    sg2 = _sg()
+    _submit(sg2, addressings_to=None, addressings_cc=[{"type": "HumanUser", "id": 12}])
+    assert _notes(sg2)[0]["addressings_cc"] == [{"type": "HumanUser", "id": 12}]

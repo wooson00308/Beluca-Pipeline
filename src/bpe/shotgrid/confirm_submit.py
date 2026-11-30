@@ -17,6 +17,7 @@ from bpe.core.confirm_guide_note import (
     pick_note_version,
 )
 from bpe.core.confirm_media import twin_version_key
+from bpe.core.confirm_recipients import pick_confirm_recipients
 from bpe.core.logging import get_logger
 from bpe.shotgrid.client import get_default_sg, get_shotgun_for_version_mutation, resolve_sudo_login
 from bpe.shotgrid.notes import build_native_style_note_subject, create_note_with_result
@@ -43,6 +44,10 @@ class ConfirmSubmitResult(NamedTuple):
     version_ok: bool = False
     version_count: int = 0
     version_error: str = ""
+    # 노트 받는 사람(To) 이름과 어디서 정했는지(artist / assignees / missing).
+    # 노트를 만들 때만 채운다.
+    recipients: Tuple[str, ...] = ()
+    recipients_source: str = ""
 
     @property
     def all_ok(self) -> bool:
@@ -80,6 +85,23 @@ def version_ids_with_twins(sg: Any, version_id: Optional[int]) -> List[int]:
     except Exception as e:
         logger.warning("confirm submit: twin version lookup failed: %s", e)
     return ids
+
+
+def version_artists(sg: Any, version_id: Optional[int]) -> List[Dict[str, Any]]:
+    """노트가 붙는 버전과 그 ``_lut`` 쌍둥이의 Artist(``Version.user``) — 붙는 버전의 것이 맨 앞.
+
+    버전이 없거나 읽기에 실패하면 빈 목록(받는 사람은 태스크 담당자로 정해진다).
+    """
+    if version_id is None:
+        return []
+    try:
+        ids = version_ids_with_twins(sg, version_id)
+        rows = sg.find("Version", [["id", "in", ids]], ["user"]) or []
+    except Exception as e:
+        logger.warning("confirm submit: version artist lookup failed: %s", e)
+        return []
+    by_id = {int(r["id"]): r.get("user") for r in rows if r.get("id") is not None}
+    return [by_id[i] for i in ids if by_id.get(i)]
 
 
 def update_version_statuses(sg: Any, version_ids: List[int], status_code: str) -> Tuple[int, str]:
@@ -201,6 +223,8 @@ def submit_confirm(
     with_version_status: bool = True,
     empty_note_text: str = EMPTY_NOTE_TEXT,
     note_task_id: Optional[int] = None,
+    to_version_artist: bool = False,
+    task_assignees: Optional[List[Dict[str, Any]]] = None,
 ) -> ConfirmSubmitResult:
     """노트(메모·그림이 있을 때만)를 보내고, 상태(고른 경우만)를 바꾼다.
 
@@ -211,16 +235,32 @@ def submit_confirm(
     (노트에는 쓴 사람의 글만 들어간다).
     *note_task_id* 는 노트의 Tasks 칸에 걸 태스크(노트가 붙는 버전의 태스크) — 샷그리드에서
     직접 단 노트와 같은 모양이라, 나중에 guide 로 표시했을 때 봇이 다루던 노트와 다르지 않다.
+    *to_version_artist* 가 참이면(컨펌 노트) 받는 사람을 노트가 붙는 버전의 Artist 로 정한다 —
+    :func:`bpe.core.confirm_recipients.pick_confirm_recipients`, *task_assignees* 는 이름 달린
+    태스크 담당자. 노트를 실제로 만들 때만 버전을 읽는다(재시도·상태만 바꿀 때는 읽지 않음).
     """
     text = (content or "").strip()
     paths = [p for p in (attachment_paths or []) if p]
     note_needed = bool(text or paths)
     note_ok, note_id, note_error = False, existing_note_id, ""
     attachment_ok, attachment_error = True, ""
+    recipients: Tuple[str, ...] = ()
+    recipients_source = ""
 
     if existing_note_id is not None:
         note_ok = True
     elif note_needed:
+        if to_version_artist:
+            artists = version_artists(sg, version_id)
+            to_links, to_names, recipients_source = pick_confirm_recipients(artists, task_assignees)
+            addressings_to = to_links
+            recipients = tuple(to_names)
+            logger.info(
+                "confirm submit: note to=%s (%s, version=%s)",
+                list(recipients),
+                recipients_source,
+                version_id,
+            )
         try:
             res = create_note_with_result(
                 sg,
@@ -285,4 +325,6 @@ def submit_confirm(
         version_ok=version_ok,
         version_count=version_count,
         version_error=version_error,
+        recipients=recipients,
+        recipients_source=recipients_source,
     )

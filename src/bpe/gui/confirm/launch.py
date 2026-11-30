@@ -58,6 +58,8 @@ def open_confirm_window(movie: Optional[str] = None, task: Optional[Dict[str, An
         win.raise_()
         win.activateWindow()
     if movie:
+        if task:  # 태스크(comp 피드백)를 들고 열면 Confirm 으로 — 받는 사람이 걸리게
+            win.use_confirm_mode()
         win.open_movie(movie, task)
     return win
 

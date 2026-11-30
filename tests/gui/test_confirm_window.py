@@ -1056,10 +1056,12 @@ def test_annotation_mode_opens_the_plate_and_sends_a_note_only(
     win._panel.set_memo_text("하늘 교체 범위 확인")
     win._on_note_requested()
     assert win._send_timer.isActive() and win._pending_status == ""
-    assert "상태는 그대로" in win._pending_summary() and "담당 1명" in win._pending_summary()
+    # 가이드 노트는 받는 사람을 걸지 않는다(걸면 피드백 봇이 업체 시트로 빼 갈 수 있음)
+    assert "상태는 그대로" in win._pending_summary()
+    assert "받는 사람 없이" in win._pending_summary() and "guide" in win._pending_summary()
     win._cancel_pending()
 
-    # 보내는 값: 상태 없음, 버전 없음, 받는 사람 = 그 샷 태스크 담당
+    # 보내는 값: 상태 없음, 버전 없음, 받는 사람 없음(담당이 있어도)
     sent: dict = {}
 
     class _Now:
@@ -1094,7 +1096,8 @@ def test_annotation_mode_opens_the_plate_and_sends_a_note_only(
     assert sent["empty_note_text"] == ""  # Annotation 노트에는 쓴 글만
     assert sent["content"] == "하늘 교체 범위 확인"
     assert sent["subject"] == "SV's Note on SHOT_A"
-    assert sent["addressings_to"] == [{"type": "HumanUser", "id": 3}]
+    assert sent["addressings_to"] is None
+    assert sent["to_version_artist"] is False and sent["task_assignees"] is None
     win._submit_busy = False
 
     # Confirm 으로 돌아가면 상태 버튼과 네 판 버튼이 돌아온다
@@ -1899,6 +1902,9 @@ def test_confirm_note_carries_the_task_being_confirmed(win: Any, monkeypatch: An
     assert sent["version_id"] == 205 and sent["task_id"] == 5
     assert sent["note_task_id"] == 5
     assert sent["status_code"] == "retake" and "empty_note_text" not in sent
+    # 받는 사람은 보내는 순간 그 버전의 Artist 로 정하라고 넘긴다(외주 = 업체 그룹)
+    assert sent["to_version_artist"] is True
+    assert isinstance(sent["task_assignees"], list)
     win._submit_busy = False
 
 
@@ -2034,3 +2040,50 @@ def test_memo_box_shows_the_status_of_the_open_shot(win: Any) -> None:
     win._reset_shot()
     win._sync_header()
     assert win._panel.memo_status() == ""
+
+
+# ── 2026-11-30 추가: 노트 받는 사람(To) — 외주 샷 피드백 누수 ─────────────────────────
+
+
+def test_pending_summary_shows_who_receives_the_confirm_note(win: Any) -> None:
+    _as_task(win, 5, "S_A")
+    win._task.update({"uploader_type": "Group", "uploader_name": "웨일", "task_assignees": []})
+    win._panel.set_memo_text("엣지 정리")
+    win._pending_status = "retake"
+    assert "받는 사람: 웨일" in win._pending_summary()
+    win._task.update({"uploader_type": "ApiUser", "uploader_name": "belucaAPI"})
+    assert "⚠ 받는 사람 없음" in win._pending_summary()
+    win._task.pop("uploader_type")
+    win._task.pop("uploader_name")
+    assert "보낼 때 정함" in win._pending_summary()
+
+
+def test_missing_recipient_is_warned_only_for_confirm_notes(win: Any) -> None:
+    from bpe.shotgrid.confirm_submit import ConfirmSubmitResult
+
+    def _res(source: str, names: tuple = ()) -> Any:
+        return ConfirmSubmitResult(
+            True, True, 11, "", True, "", False, False, "",
+            recipients=names, recipients_source=source,
+        )  # fmt: skip
+
+    _as_task(win, 5, "S_A")
+    ticket = {"task": dict(win._task), "code": ""}
+    win._on_submitted(_res("artist", ("웨일",)), [], [], dict(ticket))
+    assert "받는 사람: 웨일" in win._panel._result.text()
+    assert "⚠" not in win._panel._result.text()
+    win._on_submitted(_res("missing"), [], [], dict(ticket))
+    assert "⚠ 받는 사람 없음" in win._panel._result.text()
+    win._on_submitted(_res(""), [], [], dict(ticket))  # 가이드 노트 — 원래 받는 사람이 없다
+    assert "⚠" not in win._panel._result.text()
+
+
+def test_opening_with_a_task_switches_back_to_confirm(win: Any) -> None:
+    from bpe.core.confirm_list import MODE_ANNOTATION
+
+    win._set_mode(MODE_ANNOTATION)
+    assert win.is_annotation()
+    win.use_confirm_mode()
+    assert not win.is_annotation()
+    win.use_confirm_mode()  # 이미 Confirm 이면 그대로
+    assert not win.is_annotation()

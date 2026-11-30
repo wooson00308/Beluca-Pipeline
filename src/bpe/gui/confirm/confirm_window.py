@@ -91,6 +91,7 @@ from bpe.core.confirm_media import (
     usual_shot_root,
 )
 from bpe.core.confirm_probe import VideoInfo, codec_label, container_shortfall, probe_video
+from bpe.core.confirm_recipients import SOURCE_MISSING, preview_confirm_recipients
 from bpe.core.confirm_sequence import (
     SEQ_BUDGET_SHARE,
     SEQ_MIN_CUTS,
@@ -1558,7 +1559,16 @@ class ConfirmWindow(QWidget):
         style.set_icon(self._btn_play, "play", size=14)
         self._sync_all()
 
-    def _set_mode(self, mode: str) -> None:
+    def use_confirm_mode(self) -> None:
+        """밖(피드백 탭 등)에서 태스크를 들고 열 때 — Annotation 으로 남아 있으면 Confirm 으로.
+
+        Annotation 노트는 받는 사람 없이 edit·org 버전에 붙으므로, comp 피드백이 그렇게
+        나가지 않게 한다. 목록 서랍은 열지 않는다.
+        """
+        if self._annotation:
+            self._set_mode(MODE_CONFIRM, show_drawer=False)
+
+    def _set_mode(self, mode: str, show_drawer: bool = True) -> None:
         """Confirm(확인 대기 샷) 과 Annotation(나눠 주기 전 샷의 원본에 가이드) 을 오간다.
 
         모드가 바뀌면 열려 있던 샷은 내려놓고(쓰던 메모·그림은 초안으로 남는다) 그 모드의
@@ -1583,7 +1593,7 @@ class ConfirmWindow(QWidget):
         self._hud.hide()
         self._set_busy("")
         self._sync_all()
-        if not self._drawer.isVisible():
+        if show_drawer and not self._drawer.isVisible():
             self._toggle_drawer()
 
     def is_annotation(self) -> bool:
@@ -3278,13 +3288,19 @@ class ConfirmWindow(QWidget):
         warn = f" · {self._version_note}" if self._version_note else ""
         cc = len(self._panel.cc_users())
         cc_text = f", 참조 {cc}명" if cc else ""
+        if self._annotation:
+            # 가이드 노트는 받는 사람을 걸지 않는다 — 걸면 피드백 봇이 컨펌 피드백으로 알고
+            # 업체 시트로 빼 갈 수 있다. PD 가 guide 표시하면 가이드 봇이 버전으로 올린다.
+            return (
+                f"노트(메모 {lines}줄, 그림 {frames}장{cc_text}) 받는 사람 없이 보냄"
+                " (PD 가 guide 표시하면 가이드로 올라감) · 상태는 그대로"
+            )
+        to_text = preview_confirm_recipients(self._task)
         if not self._pending_status:
-            to = len(self._task.get("task_assignees") or [])
-            to_text = f"담당 {to}명에게" if to else "받는 사람 없이"
-            return f"노트(메모 {lines}줄, 그림 {frames}장{cc_text}) {to_text} 보냄 · 상태는 그대로"
+            return f"노트(메모 {lines}줄, 그림 {frames}장{cc_text}) · {to_text} · 상태는 그대로"
         return (
             f"노트(메모 {lines}줄, 그림 {frames}장{cc_text}) 보내고 "
-            f"상태 {self._pending_status}{warn}"
+            f"상태 {self._pending_status}{warn} · {to_text}"
         )
 
     def _show_pending(self) -> None:
@@ -3397,6 +3413,11 @@ class ConfirmWindow(QWidget):
                     ticket["note_version"] = version_code
                     staged = tempfile.mkdtemp(prefix="bpe_annot_")
                     paths = stage_annot_files(guide["items"], version_id, Path(staged))
+                else:
+                    ticket["note_shot_only"] = True
+            # 받는 사람: Confirm 은 보내는 순간 그 버전의 Artist(외주=업체 그룹)를 읽어 건다.
+            # Annotation(가이드)은 아무도 걸지 않는다 — 걸면 피드백 봇이 업체 시트로 빼 갈 수 있다.
+            confirm_note = guide is None
             try:
                 return submit_confirm(
                     sg,
@@ -3410,10 +3431,14 @@ class ConfirmWindow(QWidget):
                     content=body,
                     attachment_paths=paths + pasted,
                     author_user=me,
-                    addressings_to=addressings_for_confirm(t.get("task_assignees")),
+                    addressings_to=(
+                        addressings_for_confirm(t.get("task_assignees")) if confirm_note else None
+                    ),
                     addressings_cc=cc or None,
                     existing_note_id=existing_note_id,
                     note_task_id=note_task_id,
+                    to_version_artist=confirm_note,
+                    task_assignees=(list(t.get("task_assignees") or []) if confirm_note else None),
                     # Annotation 노트에는 쓴 글만 — 글이 없어도 대신 넣는 글이 없다
                     **({"empty_note_text": ""} if guide is not None else {}),
                 )
@@ -3578,7 +3603,15 @@ class ConfirmWindow(QWidget):
                         self._panel.clear_cc()
                 else:
                     where = str((ticket or {}).get("note_version") or "")
-                    parts.append(f"노트 보냄 → {where}" if where else "노트 보냄")
+                    names = list(getattr(res, "recipients", ()) or ())
+                    if where:
+                        parts.append(f"노트 보냄 → {where}")
+                    elif (ticket or {}).get("note_shot_only"):
+                        parts.append("노트 보냄 → 샷(붙일 edit·org 버전이 없음)")
+                    elif names:
+                        parts.append(f"노트 보냄 (받는 사람: {', '.join(names)})")
+                    else:
+                        parts.append("노트 보냄")
                     # 보낸 붙임 그림은 지운다(다른 샷으로 넘어간 뒤 끝났어도 그 파일만)
                     self._remove_files(sent)
                     self._pasted = [p for p in self._pasted if p not in sent]
@@ -3617,8 +3650,19 @@ class ConfirmWindow(QWidget):
         if can_retry:  # 다시 바꿀 때는 보냈던 그 샷의 값으로
             sent_task = (ticket or {}).get("task") or dict(self._task)
             self._retry = {"task": dict(sent_task), "code": code, "note_id": res.note_id}
+        # Confirm 노트인데 받는 사람을 못 찾았으면 업체 시트로 넘어가지 않는다 — 경고색으로 알린다
+        no_one = bool(
+            res.note_needed
+            and res.note_ok
+            and not retry
+            and getattr(res, "recipients_source", "") == SOURCE_MISSING
+        )
+        if no_one:
+            parts.append("⚠ 받는 사람 없음 — 샷그리드에서 To 를 넣어 주세요")
         text = " · ".join(parts) or "보낼 것이 없습니다"
-        self._panel.set_result(self._named(ticket, here, text), res.all_ok, can_retry=can_retry)
+        self._panel.set_result(
+            self._named(ticket, here, text), res.all_ok and not no_one, can_retry=can_retry
+        )
         # 바뀐 것이 눈에 보이게 — 목록의 그 줄은 바로 「보냄」(다른 샷으로 넘어간 뒤 끝났어도),
         # 지금 열린 샷이면 머리 줄 상태 칸도 잠깐 강조한다
         status_done = bool(res.status_needed and res.status_ok)
