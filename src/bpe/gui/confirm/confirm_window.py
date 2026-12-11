@@ -17,11 +17,12 @@ from html import escape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from PySide6.QtCore import QFileInfo, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QFileInfo, QPoint, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QDesktopServices,
+    QGuiApplication,
     QIcon,
     QImage,
     QKeyEvent,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSlider,
@@ -82,14 +84,18 @@ from bpe.core.confirm_list import (
 )
 from bpe.core.confirm_look import judge_look, sample_grid
 from bpe.core.confirm_media import (
+    VersionMovie,
     find_org,
     find_plate_media,
     find_shot_media,
+    older_versions,
     parse_version,
     quick_version_movie,
     reference_sources,
+    task_token_from_version,
     usual_shot_root,
 )
+from bpe.core.confirm_play_range import mark_in, mark_out, next_index, start_index
 from bpe.core.confirm_probe import VideoInfo, codec_label, container_shortfall, probe_video
 from bpe.core.confirm_recipients import SOURCE_MISSING, preview_confirm_recipients
 from bpe.core.confirm_sequence import (
@@ -198,7 +204,7 @@ _CHANNEL_NAMES = {CHANNEL_R: "R", CHANNEL_G: "G", CHANNEL_B: "B", CHANNEL_LUMA: 
 _TOOLS: Tuple[Tuple[str, str, str, str], ...] = (
     (TOOL_SELECT, "select", "선택", "V"),
     (TOOL_RECT, "rect", "네모", "N"),
-    (TOOL_ELLIPSE, "ellipse", "원", "O"),
+    (TOOL_ELLIPSE, "ellipse", "원", "C"),
     (TOOL_PEN, "pen", "펜", "P"),
     (TOOL_ARROW, "arrow", "화살표", "W"),
     (TOOL_TEXT, "text", "글씨", "T"),
@@ -226,13 +232,19 @@ _SHORTCUTS: Tuple[Tuple[str, Tuple[Tuple[Tuple[str, ...], str], ...]], ...] = (
             (("←", "→"), "한 프레임 앞 / 뒤"),
             (("영상 끌기",), "좌우로 끌어 프레임 넘기기 (선택 도구일 때)"),
             (("Home", "End"), "처음 / 끝 프레임"),
+            (
+                ("I", "O"),
+                "구간 시작점 / 끝점 (같은 자리에서 다시 누르면 지움)",
+            ),
+            (("Alt+I", "Alt+O"), "시작점 / 끝점 지우기"),
+            (("Alt+U",), "구간 모두 지우기"),
             (("이어 재생",), "목록의 「이어 보기」로 컷을 골라 재생 · 멈추면 그 컷이 열림"),
         ),
     ),
     (
         "그리기",
         (
-            (("V", "N", "O", "P", "W", "T"), "선택 / 네모 / 원 / 펜 / 화살표 / 글씨"),
+            (("V", "N", "C", "P", "W", "T"), "선택 / 네모 / 원 / 펜 / 화살표 / 글씨"),
             (("Ctrl+Z", "Ctrl+Y"), "되돌리기 / 다시"),
             (("Delete",), "고른 그림 지우기"),
             (("Enter",), "글씨 확정"),
@@ -308,6 +320,7 @@ def _icon_btn(icon: str, tip: str, *, checkable: bool = False, size: int = 16) -
     return b
 
 
+_PREV_PICK_W = 24  # 이전버전 옆 ▾ 단추 폭
 _STATUS_FLASH_MS = 1500  # 보낸 뒤 머리 줄 상태 칸을 강조해 두는 시간
 _APP_ICON_PX = 18  # 색이 있는 프로그램 아이콘(탐색기·샷그리드)은 선 그림보다 조금 크게
 
@@ -394,7 +407,14 @@ def _resolve_task_movie(row: Dict[str, Any]) -> str:
             proj,
             row.get("shot_code") or "",
             version_code,
-            (str(row.get("task_content") or ""), "comp", "precomp"),
+            # 버전 이름의 작업 이름(…_ai_v002 → ai)을 먼저 — 작업 영상이 다른 태스크에
+            # 걸려 올라와도(예: AI 영상이 comp 태스크에) 그 이름의 폴더에서 찾는다
+            (
+                task_token_from_version(version_code),
+                str(row.get("task_content") or ""),
+                "comp",
+                "precomp",
+            ),
         )
         if quick is not None:
             return normalize_path_str(str(quick))
@@ -561,6 +581,10 @@ class ConfirmWindow(QWidget):
         self._decode_queue: List[str] = []
         self._decoding: Optional[StreamDecodeWorker] = None
         self._ondemand_pending: Dict[Tuple[str, int], StreamDecodeWorker] = {}
+        # 판마다 바꿔 끼운 횟수 — 이전버전을 다른 버전으로 바꾸면 늘려서, 늦게 온 옛 그림을 버린다
+        self._buf_gen: Dict[str, int] = {}
+        self._older: List[VersionMovie] = []  # 이전버전 자리에 올릴 수 있는 버전들(최신 먼저)
+        self._prev_menu: Optional[QMenu] = None
         self._decode_from: Dict[str, int] = {}  # 판마다 풀기를 시작할 프레임(미리 올린 만큼 건너뜀)
         self._preload: Optional[_Preload] = None
         self._preload_token = 0
@@ -580,6 +604,9 @@ class ConfirmWindow(QWidget):
         self._frame_start = get_feedback_frame_start()
         self._playing = False
         self._loop = True
+        self._tl_hold = False  # 시간 막대를 누르고 있는 동안 재생 틱을 쉰다
+        self._in: Optional[int] = None  # 재생 구간 시작점(I) — 0부터 세는 번호
+        self._out: Optional[int] = None  # 재생 구간 끝점(O)
         self._movie = ""
         self._shot_root: Optional[Path] = None
         self._task: Dict[str, Any] = {}
@@ -681,6 +708,8 @@ class ConfirmWindow(QWidget):
         left.addWidget(self._strip)
         self._timeline = ConfirmTimeline()
         self._timeline.frame_picked.connect(self._on_frame_picked)
+        self._timeline.scrub_started.connect(self._on_tl_press)
+        self._timeline.scrub_finished.connect(self._on_tl_release)
         left.addWidget(self._timeline)
         left.addWidget(self._build_transport())
         body.addLayout(left, 1)
@@ -816,10 +845,18 @@ class ConfirmWindow(QWidget):
         for key, number, _title in _BUFFER_DEFS:
             b = KeyButton(str(number))
             b.setToolTip(f"숫자 키 {number}")
-            b.clicked.connect(lambda _c=False, k=key: self._show_buffer(k))
+            b.clicked.connect(lambda _c=False, k=key: self._on_buffer_clicked(k))
             self._buf_btns[key] = b
             seg.addWidget(b)
+            if key == KEY_PREV:  # 이전버전 옆 ▾ — 더 앞선 버전을 골라 이전버전 자리에 올린다
+                self._btn_prev_pick = _btn("▾", tip="이전버전으로 볼 버전 고르기")
+                self._btn_prev_pick.clicked.connect(self._open_prev_menu)
+                seg.addWidget(self._btn_prev_pick)
         style.make_segments(list(self._buf_btns.values()))
+        self._btn_prev_pick.setStyleSheet(
+            style.segment_style("mid") + style.fixed_width_style(_PREV_PICK_W)
+        )
+        self._btn_prev_pick.hide()
         pick.addLayout(seg)
         self._btn_diff = _btn(
             "Difference", checkable=True, tip="Difference: 지금 보는 판 − 직전에 본 판 (D)"
@@ -1237,6 +1274,9 @@ class ConfirmWindow(QWidget):
             buf.short_at = None
             buf.resample = RESAMPLE_PLAIN
         self._index, self._count = 0, 0
+        self._in, self._out, self._tl_hold = None, None, False
+        self._older = []
+        self._timeline.set_in_out(None, None)
         self._checks = []
         self._standard, self._preset_names, self._basis = None, [], ""
         self._shown, self._last_shown, self._diff = KEY_CUR, KEY_ORG, False
@@ -1672,6 +1712,7 @@ class ConfirmWindow(QWidget):
         if media.previous:
             self._bufs[KEY_PREV].version_label = media.previous.label
             self._bufs[KEY_PREV].lut_baked = media.previous.has_lut_baked
+        self._older = [] if self._annotation else older_versions(media)
         # 노트는 샷그리드의 최신 버전에 붙는다 — 보고 있는 파일이 그 버전이 아니면 알린다
         want = parse_version(str(self._task.get("latest_version_code") or ""))
         if want is not None and media.current and media.current.version != want:
@@ -2045,16 +2086,24 @@ class ConfirmWindow(QWidget):
             frame_count=max(1, self._count - start),
             resample=buf.resample,
         )
-        token = self._load_token
-        w.frame_ready.connect(lambda k, i, d, t=token: self._on_frame(k, i, d, t))
-        w.finished_ok.connect(lambda k, n, t=token, s=start: self._on_decode_done(t, k, s + n))
-        w.failed.connect(lambda k, m, t=token: self._on_decode_failed(k, m, t))
+        token, g = self._load_token, self._buf_gen.get(key, 0)
+        w.frame_ready.connect(lambda k, i, d, t=token, g=g: self._on_frame(k, i, d, t, g))
+        w.finished_ok.connect(
+            lambda k, n, t=token, s=start, g=g: self._on_decode_done(t, k, s + n, g)
+        )
+        w.failed.connect(lambda k, m, t=token, g=g: self._on_decode_failed(k, m, t, g))
         self._decoding = w
         self._decoders.append(w)
         w.start()
 
-    def _on_frame(self, key: str, index: int, data: object, token: int) -> None:
-        if token != self._load_token or self._closed:
+    def _stale(self, key: str, gen: Optional[int]) -> bool:
+        """그 판이 그 사이 다른 버전으로 바뀌었나(바뀌기 전에 시작한 풀기의 결과)."""
+        return gen is not None and gen != self._buf_gen.get(key, 0)
+
+    def _on_frame(
+        self, key: str, index: int, data: object, token: int, gen: Optional[int] = None
+    ) -> None:
+        if token != self._load_token or self._closed or self._stale(key, gen):
             return
         buf = self._bufs[key]
         buf.frames[index] = data
@@ -2083,13 +2132,15 @@ class ConfirmWindow(QWidget):
         if index == self._buffer_index(buf) and key in (self._shown, self._diff_base()):
             self._refresh_view()
 
-    def _on_decode_done(self, token: int, key: str = "", upto: int = 0) -> None:
+    def _on_decode_done(
+        self, token: int, key: str = "", upto: int = 0, gen: Optional[int] = None
+    ) -> None:
         """한 판을 다 풀었다. *upto* 는 그 판에서 그림이 올라온 마지막 번호의 다음(0부터).
 
         머리 글에 적힌 프레임 수보다 적게 풀렸으면 파일이 잘렸거나 깨진 것이다 — 「올리는 중」
         으로 두지 않고 알린다(현재버전이면 검사도 실패로 바꾼다).
         """
-        if token != self._load_token:
+        if token != self._load_token or self._stale(key, gen):
             return
         buf = self._bufs.get(key)
         if buf is not None and buf.available:
@@ -2119,8 +2170,8 @@ class ConfirmWindow(QWidget):
         self._checks = [cut, *rest]
         self._panel.set_checks(self._checks)
 
-    def _on_decode_failed(self, key: str, msg: str, token: int) -> None:
-        if token != self._load_token:
+    def _on_decode_failed(self, key: str, msg: str, token: int, gen: Optional[int] = None) -> None:
+        if token != self._load_token or self._stale(key, gen):
             return
         self._bufs[key].error = msg
         if self._decoding is not None and self._decoding.key == key:
@@ -2147,12 +2198,113 @@ class ConfirmWindow(QWidget):
             frame_count=1,
             resample=buf.resample,
         )
-        token = self._load_token
-        w.frame_ready.connect(lambda k, i, d, t=token: self._on_frame(k, i, d, t))
-        w.failed.connect(lambda k, _m, i=index: self._ondemand_pending.pop((k, i), None))
+        token, g = self._load_token, self._buf_gen.get(buf.key, 0)
+        w.frame_ready.connect(lambda k, i, d, t=token, g=g: self._on_frame(k, i, d, t, g))
+        w.failed.connect(
+            lambda k, _m, i=index, g=g: (
+                None if self._stale(k, g) else self._ondemand_pending.pop((k, i), None)
+            )
+        )
         self._ondemand_pending[(buf.key, index)] = w
         self._decoders.append(w)
         w.start()
+
+    # ── 이전버전 고르기(전전 버전까지) ───────────────────────────
+
+    def _prev_pick_allowed(self) -> bool:
+        return (
+            len(self._older) >= 2 and not self._annotation and self._seq is None and self._count > 0
+        )
+
+    def _on_buffer_clicked(self, key: str) -> None:
+        """판 버튼. 이전버전을 보고 있을 때 한 번 더 누르면 버전 목록을 띄운다."""
+        if (
+            key == KEY_PREV
+            and self._shown == KEY_PREV
+            and not self._diff
+            and self._prev_pick_allowed()
+        ):
+            self._sync_all()  # 눌린 표시를 되돌린다(판은 그대로)
+            self._open_prev_menu()
+            return
+        self._show_buffer(key)
+
+    def _open_prev_menu(self) -> None:
+        if not self._prev_pick_allowed():
+            return
+        prev = self._bufs[KEY_PREV]
+        menu = QMenu(self)
+        menu.setStyleSheet(style.menu_style())
+        for v in self._older:
+            act = menu.addAction(f"{v.label}   {v.path.name}")
+            act.setCheckable(True)
+            act.setChecked(prev.path is not None and _same_file(str(prev.path), str(v.path)))
+            act.triggered.connect(lambda _c=False, v=v: self._swap_prev_version(v))
+        anchor = self._buf_btns[KEY_PREV]
+        menu.popup(anchor.mapToGlobal(QPoint(0, anchor.height())))
+        self._prev_menu = menu  # 띄워 둔 동안 지워지지 않게
+
+    def _swap_prev_version(self, version: VersionMovie) -> None:
+        """이전버전 자리에 *version* 을 올린다. 새 파일을 먼저 읽고(그동안 지금 판은 그대로)
+        다 읽으면 한 번에 바꾼다. 이전버전을 보고 있으면 그대로 새 버전이 보인다."""
+        if self._annotation or self._seq is not None or self._count <= 0:
+            return
+        prev = self._bufs[KEY_PREV]
+        if prev.path is not None and _same_file(str(prev.path), str(version.path)):
+            self._shown = KEY_PREV
+            self._diff = False
+            self._sync_all()
+            return
+        gen = self._buf_gen.get(KEY_PREV, 0) + 1
+        self._buf_gen[KEY_PREV] = gen
+        token = self._load_token
+        w = ShotGridWorker(probe_video, str(version.path))
+        w.finished.connect(
+            lambda info, v=version, g=gen, t=token: self._on_prev_probed(info, v, g, t)
+        )
+        w.error.connect(lambda _e, v=version, g=gen, t=token: self._on_prev_probed(None, v, g, t))
+        w.start()
+        self._workers.append(w)
+
+    def _on_prev_probed(self, info: object, version: VersionMovie, gen: int, token: int) -> None:
+        if token != self._load_token or self._closed or gen != self._buf_gen.get(KEY_PREV, 0):
+            return  # 그 사이 샷이 바뀌었거나 다른 버전을 또 골랐다
+        if not isinstance(info, VideoInfo) or not info.width or not info.height:
+            self._panel.set_result(f"{version.label} 을 읽지 못했습니다 — 이전버전은 그대로", False)
+            return
+        prev, cur = self._bufs[KEY_PREV], self._bufs[KEY_CUR]
+        # 옛 판 풀기를 멈춘다 — 멈춘 일꾼은 끝 신호를 안 보내므로 자리를 직접 비운다
+        if self._decoding is not None and self._decoding.key == KEY_PREV:
+            self._decoding.stop()
+            self._decoding = None
+        self._decode_queue = [k for k in self._decode_queue if k != KEY_PREV]
+        self._decode_from.pop(KEY_PREV, None)
+        for pend in [k for k in self._ondemand_pending if k[0] == KEY_PREV]:
+            self._ondemand_pending.pop(pend).stop()
+        prev.frames = {}
+        prev.path, prev.info = version.path, info
+        prev.size = fit_decode_size(info.width, info.height, *cur.size)
+        prev.resample = RESAMPLE_PLAIN
+        prev.version_label, prev.lut_baked = version.label, version.has_lut_baked
+        prev.error, prev.short_at = "", None
+        self._look_measured.pop(KEY_PREV, None)
+        self._look_tried.discard(KEY_PREV)
+        self._lut_override.pop(KEY_PREV, None)
+        # 메모리: 한도에서 다른 판(다 올리는 판)이 쓸 만큼을 뺀 나머지 안에 들면 다 올린다
+        budget = int(get_confirm_settings()["cache_mb"]) * 1024 * 1024
+        for key, b in self._bufs.items():
+            if key != KEY_PREV and b.available and b.full:
+                budget -= frame_byte_size(*b.size) * min(
+                    self._count, b.frame_count() or self._count
+                )
+        need = frame_byte_size(*prev.size) * min(self._count, prev.frame_count() or self._count)
+        prev.full = need <= budget
+        if prev.full:
+            self._decode_queue.append(KEY_PREV)  # 0 번부터 다 푼다(반복 재생이 끊기지 않게)
+        self._start_next_decode()
+        self._request_frame(prev, self._buffer_index(prev), force=True)  # 지금 프레임 먼저
+        logger.info("confirm: previous slot -> %s", version.path.name)
+        self._sync_all()
 
     def _stop_decoders(self) -> None:
         for w in self._decoders:
@@ -2528,6 +2680,7 @@ class ConfirmWindow(QWidget):
             if self._buf_marks.get(key, "") != mark or self._buf_pos.get(key) != pos:
                 self._buf_marks[key], self._buf_pos[key] = mark, pos
                 btn.setStyleSheet(style.segment_style(pos, mark_color=mark))
+        self._btn_prev_pick.setVisible(self._prev_pick_allowed())
         self._btn_diff.setChecked(self._diff)
         for ch, btn in self._chan_btns.items():
             btn.setChecked(ch == self._channel)
@@ -2820,8 +2973,15 @@ class ConfirmWindow(QWidget):
             self._seq_pos = position(self._seq.counts(), self._seq_cut, index)
             self._seq_pause()
             return
-        self._pause()
-        self._set_index(index)
+        self._set_index(index)  # 재생 중이면 그 자리에서 이어 재생한다
+
+    def _on_tl_press(self) -> None:
+        """시간 막대를 누르는 동안은 재생 틱을 쉰다(끄는 손과 재생이 번갈아 화면을 바꾸지 않게)."""
+        if self._playing:
+            self._tl_hold = True
+
+    def _on_tl_release(self) -> None:
+        self._tl_hold = False
 
     def _on_frame_typed(self) -> None:
         try:
@@ -2833,8 +2993,7 @@ class ConfirmWindow(QWidget):
             self._seq_pause()
             self.setFocus()
             return
-        self._pause()
-        self._set_index(frame - self._frame_start)
+        self._set_index(frame - self._frame_start)  # 재생 중이면 그 자리에서 이어 재생한다
         self.setFocus()
         self._sync_labels()
 
@@ -2862,14 +3021,12 @@ class ConfirmWindow(QWidget):
         if self._seq_playing:
             self._seq_pause()
             return
-        self._pause()
-        self._set_index(0)
+        self._set_index(0)  # 재생 중이면 처음부터 이어 재생한다
 
     def _go_last(self) -> None:
         if self._seq_playing:
             self._seq_pause()
             return
-        self._pause()
         self._set_index(self._count - 1)
 
     def _toggle_play(self) -> None:
@@ -2882,13 +3039,14 @@ class ConfirmWindow(QWidget):
         if self._playing:
             self._pause()
         elif self._count > 1:
-            if self._index >= self._count - 1:
-                self._index = 0
+            # 끝(또는 구간 끝점)에 서 있거나 구간 밖이면 처음(또는 시작점)부터
+            self._set_index(start_index(self._index, self._count, self._in, self._out))
             self._playing = True
             self._play_timer.start(max(1, int(round(1000.0 / (self._fps or 24.0)))))
             style.set_icon(self._btn_play, "pause", size=14)
 
     def _pause(self) -> None:
+        self._tl_hold = False
         if self._playing:
             self._playing = False
             self._play_timer.stop()
@@ -2898,17 +3056,40 @@ class ConfirmWindow(QWidget):
         if self._seq_playing:
             self._seq_tick()
             return
-        nxt = self._index + 1
-        if nxt >= self._count:
-            if not self._loop:
-                self._pause()
-                return
-            nxt = 0
+        if self._tl_hold:
+            return  # 시간 막대를 끄는 중
+        nxt = next_index(self._index, self._count, self._loop, self._in, self._out)
+        if nxt is None:  # 반복이 꺼져 있고 끝(또는 끝점)에 닿았다
+            self._pause()
+            return
         buf = self._bufs[self._shown]
         if buf.full and buf.frames.get(min(nxt, (buf.frame_count() or self._count) - 1)) is None:
             return  # 아직 메모리에 안 올라온 프레임 — 올라올 때까지 기다린다
         self._index = nxt
         self._refresh_view()
+
+    # ── 재생 구간(I·O, 누크와 같은 키) ─────────────────────────────
+
+    def _range_allowed(self) -> bool:
+        return self._seq is None and self._count > 0  # 이어 보기 중에는 받지 않는다
+
+    def _set_range(self, in_idx: Optional[int], out_idx: Optional[int]) -> None:
+        self._in, self._out = in_idx, out_idx
+        self._timeline.set_in_out(in_idx, out_idx)
+
+    def _mark_in(self) -> None:
+        if self._range_allowed():
+            self._set_range(*mark_in(self._index, self._in, self._out))
+
+    def _mark_out(self) -> None:
+        if self._range_allowed():
+            self._set_range(*mark_out(self._index, self._in, self._out))
+
+    def _clear_in(self) -> None:
+        self._set_range(None, self._out)
+
+    def _clear_out(self) -> None:
+        self._set_range(self._in, None)
 
     # ── 그림·메모 ────────────────────────────────────────────────
 
@@ -3764,6 +3945,11 @@ class ConfirmWindow(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         key = event.key()
         ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        # 키 이벤트에 Alt 가 빠져 오는 경우가 있어 지금 눌린 키 상태도 함께 본다
+        alt = bool(
+            (event.modifiers() | QGuiApplication.queryKeyboardModifiers())
+            & Qt.KeyboardModifier.AltModifier
+        )
         if key == Qt.Key.Key_Escape:
             if self._layer.is_editing_text():
                 self._layer.cancel_text_edit()
@@ -3796,6 +3982,16 @@ class ConfirmWindow(QWidget):
             pass  # 지난 Note 에서 끌어 고른 글을 복사했다
         elif ctrl:
             super().keyPressEvent(event)
+        elif alt and letter == "I":
+            self._clear_in()
+        elif alt and letter == "O":
+            self._clear_out()
+        elif alt and letter == "U":
+            self._set_range(None, None)
+        elif letter == "I":
+            self._mark_in()
+        elif letter == "O":
+            self._mark_out()
         elif Qt.Key.Key_1 <= key <= Qt.Key.Key_4:
             self._show_buffer(_BUFFER_DEFS[key - Qt.Key.Key_1][0])
         elif key == Qt.Key.Key_Space:
@@ -3835,7 +4031,7 @@ class ConfirmWindow(QWidget):
             self._view_fill()
         elif letter == "S":
             self._toggle_slate()
-        elif letter in ("V", "N", "O", "P", "W", "T"):
+        elif letter in {k for _t, _i, _l, k in _TOOLS}:
             self._set_tool(next(t for t, _i, _l, k in _TOOLS if k == letter))
         else:
             super().keyPressEvent(event)

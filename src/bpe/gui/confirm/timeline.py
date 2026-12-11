@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional, Set
+from typing import List, Optional, Set, Tuple
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPaintEvent, QPen, QPolygonF
@@ -39,6 +39,8 @@ class ConfirmTimeline(QWidget):
     """프레임을 고르는 눈금 막대. 번호는 화면 프레임 번호(예: 1001~1074)로 보여 준다."""
 
     frame_picked = Signal(int)  # 0부터 세는 번호
+    scrub_started = Signal()  # 막대를 눌렀다(끄는 동안은 재생을 쉰다)
+    scrub_finished = Signal()  # 막대에서 손을 뗐다
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -49,6 +51,9 @@ class ConfirmTimeline(QWidget):
         self._current = 0
         self._cached: Set[int] = set()
         self._marks: List[int] = []
+        self._in: Optional[int] = None
+        self._out: Optional[int] = None
+        self._pressed = False
 
     def set_range(self, frame_start: int, count: int) -> None:
         self._start, self._count = int(frame_start), max(0, int(count))
@@ -72,6 +77,15 @@ class ConfirmTimeline(QWidget):
 
     def marks(self) -> List[int]:
         return list(self._marks)
+
+    def set_in_out(self, in_idx: Optional[int], out_idx: Optional[int]) -> None:
+        """재생 구간(I·O) — 0부터 세는 번호, 없으면 ``None``."""
+        if (in_idx, out_idx) != (self._in, self._out):
+            self._in, self._out = in_idx, out_idx
+            self.update()
+
+    def in_out(self) -> Tuple[Optional[int], Optional[int]]:
+        return self._in, self._out
 
     def count(self) -> int:
         return self._count
@@ -115,6 +129,23 @@ class ConfirmTimeline(QWidget):
             QRectF(_MARGIN + per * self._current, 1, max(per, 2.0), _HEIGHT - 1),
             QColor(style.CURRENT_CELL),
         )
+
+        # 재생 구간(I·O): 바깥을 어둡게 덮고 양 끝에 세로 선
+        if self._in is not None or self._out is not None:
+            lo = 0 if self._in is None else max(0, min(last, self._in))
+            hi = last if self._out is None else max(0, min(last, self._out))
+            shade = QColor(style.RANGE_OUT)
+            if lo > 0:
+                p.fillRect(QRectF(_MARGIN, 1, per * lo, _HEIGHT - 1), shade)
+            if hi < last:
+                p.fillRect(
+                    QRectF(_MARGIN + per * (hi + 1), 1, per * (last - hi), _HEIGHT - 1), shade
+                )
+            edge = QColor(style.RANGE_EDGE)
+            if self._in is not None:
+                p.fillRect(QRectF(_MARGIN + per * lo - 1, 1, 2, _HEIGHT - 1), edge)
+            if self._out is not None:
+                p.fillRect(QRectF(_MARGIN + per * (hi + 1) - 1, 1, 2, _HEIGHT - 1), edge)
 
         # 밑줄: 전체는 어둡게, 메모리에 올라온 구간은 초록
         p.fillRect(QRectF(_MARGIN, _BASE_Y, self._span(), _BASE_H), QColor(style.CELL_EDGE))
@@ -188,8 +219,15 @@ class ConfirmTimeline(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._count > 0:
+            self._pressed = True
+            self.scrub_started.emit()
             self.frame_picked.emit(self.index_at(event.position().x()))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.buttons() & Qt.MouseButton.LeftButton and self._count > 0:
             self.frame_picked.emit(self.index_at(event.position().x()))
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed:
+            self._pressed = False
+            self.scrub_finished.emit()

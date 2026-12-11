@@ -312,7 +312,7 @@ def test_keyboard_shortcuts(win: Any, qtbot: Any) -> None:
     assert win._index == 4
     for key, tool in (
         (Qt.Key.Key_N, "rect"),
-        (Qt.Key.Key_O, "ellipse"),
+        (Qt.Key.Key_C, "ellipse"),
         (Qt.Key.Key_P, "pen"),
         (Qt.Key.Key_W, "arrow"),
         (Qt.Key.Key_T, "text"),
@@ -2087,3 +2087,162 @@ def test_opening_with_a_task_switches_back_to_confirm(win: Any) -> None:
     assert not win.is_annotation()
     win.use_confirm_mode()  # 이미 Confirm 이면 그대로
     assert not win.is_annotation()
+
+
+def test_jumping_while_playing_keeps_playing(win: Any) -> None:
+    win._play_timer.stop()
+    win._toggle_play()
+    win._play_timer.stop()  # 시계는 멈추고 틱을 손으로 부른다
+    assert win._playing
+    win._on_frame_picked(3)  # 시간 막대를 누름
+    assert win._playing and win._index == 3
+    win._on_play_tick()
+    assert win._index == 4
+    win._go_first()  # 처음으로
+    assert win._playing and win._index == 0
+    win._frame_edit.setText(str(win._frame_start + 2))
+    win._on_frame_typed()  # 프레임 번호 입력
+    assert win._playing and win._index == 2
+    win._step(1)  # 화살표 한 장은 지금처럼 멈춤
+    assert not win._playing
+    win._on_frame_picked(1)  # 멈춰 있을 때는 이동만
+    assert not win._playing and win._index == 1
+
+
+def test_dragging_the_timeline_pauses_ticks_until_release(win: Any) -> None:
+    win._toggle_play()
+    win._play_timer.stop()
+    win._timeline.scrub_started.emit()
+    win._on_frame_picked(2)
+    win._on_play_tick()
+    assert win._index == 2 and win._playing  # 끄는 동안은 틱이 프레임을 바꾸지 않는다
+    win._timeline.scrub_finished.emit()
+    win._on_play_tick()
+    assert win._index == 3 and win._playing
+
+
+def test_in_out_keys_loop_a_range_like_nuke(win: Any) -> None:
+    def press(key: Any, mod: Any = Qt.KeyboardModifier.NoModifier) -> None:
+        QTest.keyClick(win, key, mod)
+
+    win._set_index(1)
+    press(Qt.Key.Key_I)
+    win._set_index(3)
+    press(Qt.Key.Key_O)
+    assert (win._in, win._out) == (1, 3)
+    assert win._timeline.in_out() == (1, 3)
+    assert win._layer.tool() != "ellipse"  # O 는 더 이상 원 도구가 아니다
+    win._set_index(5)
+    win._toggle_play()
+    win._play_timer.stop()
+    assert win._index == 1  # 구간 밖에서 누르면 시작점부터
+    for want in (2, 3, 1, 2):
+        win._on_play_tick()
+        assert win._index == want
+    win._pause()
+    press(Qt.Key.Key_O, Qt.KeyboardModifier.AltModifier)
+    assert (win._in, win._out) == (1, None)
+    assert win._layer.tool() != "ellipse"  # Alt+O 도 원 도구로 가지 않는다
+    press(Qt.Key.Key_I, Qt.KeyboardModifier.AltModifier)
+    assert (win._in, win._out) == (None, None)
+    assert win._timeline.in_out() == (None, None)
+
+
+def test_range_is_cleared_when_the_shot_changes(win: Any, shot: Path, qtbot: Any) -> None:
+    win._set_index(2)
+    win._mark_in()
+    assert win._in == 2
+    win.open_movie(str(shot / "comp" / "devl" / "renders" / "SHOT_A_comp_v001.mov"))
+    assert (win._in, win._out) == (None, None)
+    assert win._timeline.in_out() == (None, None)
+
+
+def test_range_band_draws_without_error(qapp: Any) -> None:
+    _ = qapp
+    t = ConfirmTimeline()
+    t.resize(600, 50)
+    t.set_range(1001, 40)
+    t.set_in_out(5, 20)
+    t.grab()  # 그리다 죽지 않는지
+    t.set_in_out(None, 20)
+    t.grab()
+    t.set_in_out(30, None)
+    t.grab()
+
+
+def test_previous_slot_can_load_an_older_version(qtbot: Any, tmp_app_dir: Path, shot: Path) -> None:
+    import os
+
+    from bpe.core.confirm_media import VersionMovie
+
+    _ = tmp_app_dir
+    renders = shot / "comp" / "devl" / "renders"
+    if not _make(os.environ["FFMPEG_PATH"], renders / "SHOT_A_comp_v003.mov", 6, "smptebars"):
+        pytest.skip("시험 영상을 만들 수 없는 ffmpeg")
+    w = ConfirmWindow()
+    qtbot.addWidget(w)
+    w.resize(1100, 700)
+    w.show()
+    qtbot.waitExposed(w)
+    w.open_movie(str(renders / "SHOT_A_comp_v003.mov"))
+    prev = w._bufs[KEY_PREV]
+    qtbot.waitUntil(lambda: w._count == 6 and len(prev.frames) >= 6, timeout=30000)
+    assert prev.version_label == "v002"  # 처음에는 지금처럼 바로 앞 버전
+    assert [v.label for v in w._older] == ["v002", "v001"]
+    assert w._btn_prev_pick.isVisible()
+    old_first = prev.frames[0]
+
+    w._show_buffer(KEY_PREV)
+    w._on_buffer_clicked(KEY_PREV)  # 이전버전을 보는 중에 한 번 더 누르면 목록
+    assert w._prev_menu is not None and w._prev_menu.isVisible()
+    assert [a.isChecked() for a in w._prev_menu.actions()] == [True, False]
+    assert w._shown == KEY_PREV
+    w._prev_menu.close()
+
+    w._swap_prev_version(w._older[1])
+    assert prev.version_label == "v002"  # 새 파일을 다 읽기 전에는 지금 판 그대로
+    qtbot.waitUntil(lambda: prev.version_label == "v001" and len(prev.frames) >= 6, timeout=30000)
+    assert w._shown == KEY_PREV and prev.path is not None and prev.path.name.endswith("v001.mov")
+    assert prev.frames[0] != old_first
+    assert w._decoding is None or w._decoding.key != KEY_PREV or w._decode_queue == []
+
+    # 바꾸기 전에 시작한 풀기의 늦은 결과는 버린다
+    w._on_frame(KEY_PREV, 0, b"old", w._load_token, 0)
+    assert prev.frames[0] != b"old"
+    marker = object()
+    w._decoding = marker  # type: ignore[assignment]
+    w._on_decode_done(w._load_token, KEY_PREV, 1, 0)
+    assert w._decoding is marker and prev.short_at is None
+    w._decoding = None
+
+    # 읽지 못한 버전이면 이전버전은 그대로 두고 알린다
+    bad = VersionMovie(9, renders / "nope.mov", False)
+    w._on_prev_probed(None, bad, w._buf_gen[KEY_PREV], w._load_token)
+    assert prev.version_label == "v001" and len(prev.frames) >= 6
+
+    # 샷이 바뀌면 목록을 비운다
+    w.open_movie(str(renders / "SHOT_A_comp_v002.mov"))
+    assert w._older == [] or [v.label for v in w._older] == ["v001"]
+    w.close()
+
+
+def test_prev_pick_hidden_with_only_one_older_version(win: Any) -> None:
+    assert [v.label for v in win._older] == ["v001"]
+    assert not win._btn_prev_pick.isVisible()
+    win._show_buffer(KEY_PREV)
+    win._on_buffer_clicked(KEY_PREV)  # 고를 것이 없으면 지금처럼(판만 보임)
+    assert win._prev_menu is None and win._shown == KEY_PREV
+
+
+def test_alt_u_clears_whole_range_and_repeat_key_toggles(win: Any) -> None:
+    win._set_index(1)
+    QTest.keyClick(win, Qt.Key.Key_I)
+    win._set_index(4)
+    QTest.keyClick(win, Qt.Key.Key_O)
+    assert (win._in, win._out) == (1, 4)
+    QTest.keyClick(win, Qt.Key.Key_O)  # 끝점 자리에서 다시 O → 끝점 지움
+    assert (win._in, win._out) == (1, None)
+    QTest.keyClick(win, Qt.Key.Key_O)
+    QTest.keyClick(win, Qt.Key.Key_U, Qt.KeyboardModifier.AltModifier)  # 누크 Alt+U
+    assert (win._in, win._out) == (None, None)
+    assert win._timeline.in_out() == (None, None)

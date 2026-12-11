@@ -67,6 +67,54 @@ def twin_version_key(code: str) -> str:
     return _LUT_RE.sub("", name).lower()
 
 
+def _strip_ext(name: str) -> str:
+    low = name.lower()
+    for ext in VIDEO_EXTS:
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
+def version_stem(name: str) -> str:
+    """버전 번호와 ``_lut`` 를 뗀 이름 줄기(소문자) — ``x_ai_v002_lut.mov`` → ``x_ai``.
+
+    번호가 없으면 확장자만 뗀 소문자 이름.
+    """
+    base = _LUT_RE.sub("", _strip_ext((name or "").strip()))
+    found = list(_VERSION_RE.finditer(base))
+    if found:
+        base = base[: found[-1].start()]
+    return base.lower()
+
+
+def task_token_from_version(code: str) -> str:
+    """버전 이름에서 작업 이름 토막을 읽는다 — ``ep12_s050_0040_ai_v002`` → ``ai``.
+
+    마지막 ``_v###`` 바로 앞 토막이 영문자로만 되어 있을 때만 쓴다(샷 번호 ``0140`` 같은
+    것은 버림). 못 읽으면 빈 글.
+    """
+    token = version_stem(code).rsplit("_", 1)[-1] if "_" in version_stem(code) else ""
+    return token if token.isascii() and token.isalpha() else ""
+
+
+def task_folder(shot_root: Path, name: str) -> Path:
+    """샷 폴더 아래 작업 폴더 — 이름의 대소문자가 달라도(``AI``·``ai``) 실제 폴더를 찾는다.
+
+    없으면 ``shot_root / name`` 을 그대로 돌려준다.
+    """
+    exact = shot_root / name
+    try:
+        if exact.is_dir():
+            return exact
+        want = name.lower()
+        for d in shot_root.iterdir():
+            if d.is_dir() and d.name.lower() == want:
+                return d
+    except OSError:
+        pass
+    return exact
+
+
 def shot_root_from_movie(movie: Path) -> Optional[Path]:
     """작업본 경로에서 샷 폴더를 찾는다.
 
@@ -115,12 +163,19 @@ def _version_dirs(folder: Path) -> List[Path]:
     return sorted(dirs, key=lambda d: int(d.name[1:]), reverse=True)
 
 
-def find_versions(shot_root: Path, task_dir: str = "comp") -> List[VersionMovie]:
-    """샷의 작업 폴더(*task_dir*) 버전 영상 — 번호 순. 같은 번호는 룩업 안 입힌 것을 우선한다."""
+def find_versions(
+    shot_root: Path, task_dir: str = "comp", stem: Optional[str] = None
+) -> List[VersionMovie]:
+    """샷의 작업 폴더(*task_dir*) 버전 영상 — 번호 순. 같은 번호는 룩업 안 입힌 것을 우선한다.
+
+    *stem* 을 주면 이름 줄기(:func:`version_stem`)가 같은 영상만 센다.
+    """
     best: Dict[int, VersionMovie] = {}
 
     def offer(path: Path, version: Optional[int]) -> None:
         if version is None:
+            return
+        if stem is not None and version_stem(path.name) != stem:
             return
         cand = VersionMovie(version, path, is_lut_baked(path.name))
         cur = best.get(version)
@@ -178,7 +233,7 @@ def quick_version_movie(
         if not name or name.lower() in seen:
             continue
         seen.append(name.lower())
-        for p, _dir_version in _task_videos(root / name):
+        for p, _dir_version in _task_videos(task_folder(root, name)):
             if p.stem.lower() == want:
                 return p
     return None
@@ -263,7 +318,11 @@ def find_shot_media(current_movie: Path, shot_root: Optional[Path] = None) -> Sh
     if root is None:
         return ShotMedia(None, current, None, [current], None, None)
 
-    versions = find_versions(root, task_dir_of(current_movie, root))
+    task = task_dir_of(current_movie, root)
+    # comp·precomp 밖의 작업 폴더(예 AI)에는 다른 작업의 영상(_comp_v###)이 섞여 있기도 하다 —
+    # 거기서는 지금 영상과 이름 줄기가 같은 것만 버전으로 센다.
+    stem = None if task.lower() in _TASK_DIRS else version_stem(current_movie.name)
+    versions = find_versions(root, task, stem)
     if not any(v.path == current_movie for v in versions):
         versions = [v for v in versions if v.version != current.version] + [current]
         versions.sort(key=lambda v: v.version)
@@ -272,6 +331,13 @@ def find_shot_media(current_movie: Path, shot_root: Optional[Path] = None) -> Sh
     older = [v for v in versions if v.version < current.version]
     previous = older[-1] if older else None
     return ShotMedia(root, current, previous, versions, find_org(root), find_edit(root))
+
+
+def older_versions(media: ShotMedia) -> List[VersionMovie]:
+    """지금 보는 판보다 앞선 버전들 — 최신 먼저(이전버전 고르기 목록)."""
+    if media.current is None:
+        return []
+    return [v for v in reversed(media.versions) if v.version < media.current.version]
 
 
 def reference_sources(shot_root: Path) -> List[Tuple[str, Path]]:

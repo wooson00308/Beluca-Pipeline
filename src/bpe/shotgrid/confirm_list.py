@@ -239,9 +239,17 @@ def list_confirm_tasks(
     statuses: Optional[Sequence[str]] = None,
     limit: int = 500,
 ) -> List[Dict[str, Any]]:
-    """확인 대기 태스크 목록. 각 줄에 최근 버전(``latest_version_*``)과 올린 쪽을 채운다."""
+    """확인 대기 태스크 목록. 각 줄에 최근 버전(``latest_version_*``)과 올린 쪽을 채운다.
+
+    태스크 이름은 따지지 않는다 — 상태(sv·tm·cgi 등)가 기준이라 comp 밖의 태스크(AI·motion 등)도
+    올라온다.
+    """
     rows = list_review_tasks_for_project(
-        sg, int(project_id), statuses=list(statuses or DEFAULT_STATUSES), limit=limit
+        sg,
+        int(project_id),
+        statuses=list(statuses or DEFAULT_STATUSES),
+        task_content="",
+        limit=limit,
     )
     for r in rows:
         r.setdefault("uploader_type", "")

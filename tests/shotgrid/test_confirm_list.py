@@ -243,3 +243,19 @@ def test_picked_shots_are_read_in_chunks(monkeypatch: pytest.MonkeyPatch) -> Non
     rows = list_shots_for_annotation(sg, 1, [10, 20, 30])
     assert len(rows) == 3
     assert asked == [("Shot", 2), ("Task", 2), ("Shot", 1), ("Task", 1)]
+
+
+def test_list_confirm_tasks_is_by_status_not_task_name() -> None:
+    sg = _sg()
+    ai = _task(3, "S_0030", "sv", 73)
+    ai["content"] = "AI"
+    sg._add_entity("Task", ai)
+    motion = _task(4, "S_0040", "tm", 74)
+    motion["content"] = "motion"
+    sg._add_entity("Task", motion)
+    done = _task(5, "S_0050", "fin", 75)
+    done["content"] = "AI"
+    sg._add_entity("Task", done)
+    rows = {r["shot_code"]: r for r in list_confirm_tasks(sg, 1)}
+    assert set(rows) == {"S_0010", "S_0020", "S_0030", "S_0040"}  # 상태가 아닌 fin 은 빠짐
+    assert rows["S_0030"]["task_content"] == "AI"

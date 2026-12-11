@@ -225,3 +225,104 @@ def test_reference_sources_lists_latest_work_first(tmp_path: Path) -> None:
     assert [name for name, _p in got] == ["comp v003", "ORG plate", "edit"]
     assert got[0][1] == files[1]
     assert reference_sources(tmp_path / "none") == []
+
+
+def test_task_token_and_stem_from_version_names() -> None:
+    from bpe.core.confirm_media import task_token_from_version, version_stem
+
+    assert task_token_from_version("ep12_s050_0040_ai_v002") == "ai"
+    assert task_token_from_version("EP12_S050_0040_AI_v002_lut.mov") == "ai"
+    assert task_token_from_version("ep12_s050_0040_comp_v006") == "comp"
+    assert task_token_from_version("S100_0140_v003") == ""  # 샷 번호는 작업 이름이 아니다
+    assert task_token_from_version("ep09_s005_0010_v001") == ""
+    assert task_token_from_version("") == ""
+    assert version_stem("ep12_s050_0040_ai_v002_lut.mov") == "ep12_s050_0040_ai"
+    assert version_stem("ep12_s050_0040_AI_v003.mov") == "ep12_s050_0040_ai"
+    assert version_stem("ep12_s050_0040_comp_v002.mov") == "ep12_s050_0040_comp"
+
+
+def _ai_shot(tmp_path: Path, folder: str) -> Path:
+    shot = tmp_path / "MMK_028" / "04_sq" / "ep12" / "ep12_s050_0040"
+    _touch(shot / "plate" / "org" / "v001" / "mov" / "ep12_s050_0040_org_v001.mov")
+    _touch(shot / "comp" / "devl" / "renders" / "ep12_s050_0040_comp_v006.mov")
+    for v in (1, 2, 3):
+        _touch(shot / folder / "devl" / "renders" / f"ep12_s050_0040_ai_v00{v}.mov")
+    return shot
+
+
+def test_ai_version_on_comp_task_is_found_in_ai_folder(tmp_path: Path) -> None:
+    from bpe.core.confirm_media import task_token_from_version
+
+    for folder in ("AI", "ai"):
+        base = tmp_path / folder
+        shot = _ai_shot(base, folder)
+        code = "ep12_s050_0040_ai_v002"
+        # 줄은 comp 태스크(task_content="comp")지만 버전 이름의 작업 이름을 먼저 본다
+        tasks = (task_token_from_version(code), "comp", "comp", "precomp")
+        found = quick_version_movie(str(base), "MMK_028", "ep12_s050_0040", code, tasks)
+        assert found is not None and found.name == "ep12_s050_0040_ai_v002.mov"
+        assert found.parent.parent.parent.name.lower() == "ai"  # AI·ai 어느 쪽이든
+        assert found.parent.parent.parent.parent == shot
+        # 예전처럼 comp 폴더만 보면 못 찾는다(고치기 전 모습)
+        old = quick_version_movie(
+            str(base), "MMK_028", "ep12_s050_0040", code, ("comp", "comp", "precomp")
+        )
+        assert old is None
+
+
+def test_ai_folder_previous_versions_skip_mixed_comp_movies(tmp_path: Path) -> None:
+    shot = tmp_path / "ep04_s003_0090"
+    _touch(shot / "plate" / "org" / "v001" / "mov" / "ep04_s003_0090_org_v001.mov")
+    ren = shot / "ai" / "devl" / "renders"
+    _touch(ren / "ep04_s003_0090_comp_v001.mov")  # 섞여 있는 다른 작업 영상
+    _touch(ren / "ep04_s003_0090_comp_v002_lut.mov")
+    _touch(ren / "ep04_s003_0090_ai_v001.mov")
+    cur = _touch(ren / "ep04_s003_0090_ai_v003.mov")
+    media = find_shot_media(cur)
+    assert [v.path.name for v in media.versions] == [
+        "ep04_s003_0090_ai_v001.mov",
+        "ep04_s003_0090_ai_v003.mov",
+    ]
+    assert media.previous is not None and media.previous.path.name == "ep04_s003_0090_ai_v001.mov"
+
+
+def test_ai_folder_with_only_one_ai_movie_has_no_previous(tmp_path: Path) -> None:
+    shot = tmp_path / "ep10_s013_0030"
+    _touch(shot / "plate" / "org" / "v001" / "mov" / "ep10_s013_0030_org_v001.mov")
+    ren = shot / "AI" / "devl" / "renders"
+    _touch(ren / "ep10_s013_0030_comp_v001.mov")
+    cur = _touch(ren / "ep10_s013_0030_ai_v002.mov")
+    assert find_shot_media(cur).previous is None
+
+
+def test_ai_folder_without_task_name_in_file_names(tmp_path: Path) -> None:
+    shot = tmp_path / "ep09_s005_0010"
+    _touch(shot / "plate" / "org" / "v001" / "mov" / "ep09_s005_0010_org_v001.mov")
+    _touch(shot / "ai" / "ep09_s005_0010_v001.mov")
+    cur = _touch(shot / "ai" / "ep09_s005_0010_v002.mov")
+    media = find_shot_media(cur)
+    assert media.previous is not None and media.previous.path.name == "ep09_s005_0010_v001.mov"
+
+
+def test_comp_folder_keeps_every_name_like_before(tmp_path: Path) -> None:
+    # comp 폴더는 이름 줄기를 따지지 않는다(외주 납품 이름이 버전마다 달라도 지금처럼)
+    shot = tmp_path / "S1"
+    ren = shot / "comp" / "devl" / "renders"
+    _touch(shot / "plate" / "org" / "S1_org_v001.mov")
+    _touch(ren / "S1_comp_v001_crowdadd.mov")
+    cur = _touch(ren / "S1_comp_v002.mov")
+    media = find_shot_media(cur)
+    assert media.previous is not None and media.previous.version == 1
+
+
+def test_older_versions_newest_first(tmp_path: Path) -> None:
+    from bpe.core.confirm_media import older_versions
+
+    shot = tmp_path / "S2"
+    ren = shot / "comp" / "devl" / "renders"
+    _touch(shot / "plate" / "org" / "S2_org_v001.mov")
+    for v in (1, 2, 3, 5):
+        _touch(ren / f"S2_comp_v00{v}.mov")
+    cur = ren / "S2_comp_v005.mov"
+    assert [v.version for v in older_versions(find_shot_media(cur))] == [3, 2, 1]
+    assert older_versions(find_shot_media(ren / "S2_comp_v001.mov")) == []

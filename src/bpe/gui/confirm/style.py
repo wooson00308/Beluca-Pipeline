@@ -58,6 +58,8 @@ DISABLED = "#8c8c8c"
 GHOST = "#5b5b5b"
 CELL_EDGE = "#3a3a3a"
 CURRENT_CELL = "#303030"
+RANGE_OUT = "#a0101010"  # 재생 구간(I·O) 바깥을 덮는 반투명 검정(#AARRGGBB)
+RANGE_EDGE = "#e8a33d"  # 재생 구간 양 끝 선
 
 # ── 크기·글씨 ────────────────────────────────────────────────────
 CONTROL_H = 26  # 조작부 한 칸의 전체 높이(테두리 포함)
@@ -270,6 +272,17 @@ def swatch_style(color: str, selected: bool) -> str:
         f"QPushButton {{ min-width: 14px; max-width: 14px; height: 14px; padding: 0px; "
         f"border: 2px solid {ring}; border-radius: 2px; background: {color}; }}"
         f"QPushButton:hover {{ background: {color}; border-color: {TEXT}; }}"
+    )
+
+
+def menu_style() -> str:
+    """컨펌 창에서 띄우는 작은 목록(QMenu) — 창과 같은 색·글씨."""
+    return (
+        f"QMenu {{ background: {RAISED}; color: {TEXT}; border: 1px solid {EDGE}; "
+        f"border-radius: {RADIUS}px; padding: 4px 0; font-size: {FONT_PX}px; }}"
+        f"QMenu::item {{ padding: 5px 18px 5px 24px; }}"
+        f"QMenu::item:selected {{ background: {ON}; color: {TEXT_STRONG}; }}"
+        f"QMenu::indicator {{ width: 12px; height: 12px; left: 6px; }}"
     )
 
 
