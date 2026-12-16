@@ -65,10 +65,22 @@ jobs:
           pip install -e ".[dev]"
           pip install pyinstaller
 
-      - name: Download launcher binary
+      - name: Download launcher binary (macOS)
+        if: runner.os == 'macOS'
         run: |
-          gh release download --repo wooson00308/Beluca-Launcher --pattern "BPELauncher-${{ runner.os == 'macOS' && 'macOS' || 'Windows' }}.zip" --dir launcher-dl
+          gh release download --repo wooson00308/Beluca-Launcher --pattern "BPELauncher-macOS.zip" --dir launcher-dl
           cd launcher-dl && unzip *.zip && cd ..
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # Windows 러너 이미지에서 unzip 이 빠져 PowerShell 기본 Expand-Archive 로 푼다
+      - name: Download launcher binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          gh release download --repo wooson00308/Beluca-Launcher --pattern "BPELauncher-Windows.zip" --dir launcher-dl
+          Expand-Archive -Path launcher-dl/BPELauncher-Windows.zip -DestinationPath launcher-dl -Force
+          if (-not (Test-Path launcher-dl/BPELauncher.exe)) { throw "launcher-dl/BPELauncher.exe 없음" }
         env:
           GH_TOKEN: ${{ github.token }}
 
