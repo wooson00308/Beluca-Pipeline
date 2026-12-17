@@ -7,14 +7,20 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import (
+    QAction,
+    QColor,
     QDesktopServices,
+    QIcon,
     QIntValidator,
     QMouseEvent,
+    QPainter,
+    QPen,
     QPixmap,
     QResizeEvent,
     QShowEvent,
@@ -31,6 +37,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -64,6 +71,7 @@ from bpe.gui.shotgrid_open_shot import setup_copy_shot_name_button, setup_shotgr
 from bpe.gui.widgets.clickable_image import ClickableImage
 from bpe.gui.widgets.facet_filter_panel import FacetFilterPanel
 from bpe.gui.widgets.nukex_version_dialog import choose_nukex_launcher
+from bpe.gui.widgets.task_status_change_dialog import confirm_task_status_change
 from bpe.gui.workers.sg_worker import ShotGridWorker
 from bpe.shotgrid.client import get_default_sg
 from bpe.shotgrid.notes import (
@@ -77,11 +85,21 @@ from bpe.shotgrid.shot_filters import discover_shot_facet_fields, fetch_shot_fac
 from bpe.shotgrid.shots import search_shots_by_code_for_autocomplete
 from bpe.shotgrid.tasks import (
     BELUCA_TASK_STATUS_PRESETS,
+    STATUS_CHANGE_ALREADY,
+    STATUS_CHANGE_CONFLICT,
+    STATUS_CHANGE_NOT_MINE,
+    STATUS_CHANGE_OK,
+    change_my_task_status,
     fetch_representative_my_tasks_row_for_project_shot,
     list_comp_tasks_for_project_user,
     load_my_tasks_all_tasks_bundle,
 )
-from bpe.shotgrid.users import guess_human_user_for_me, list_project_assignees, search_human_users
+from bpe.shotgrid.users import (
+    guess_human_user_for_me,
+    human_user_matches_os_login,
+    list_project_assignees,
+    search_human_users,
+)
 from bpe.shotgrid.versions import list_versions_for_shot
 
 logger = get_logger("gui.tabs.my_tasks_tab")
@@ -147,6 +165,30 @@ def _pick_user_for_enter_resolve(
 
 def _status_cell_colors(status_code: str) -> Tuple[str, str]:
     return theme.task_status_badge_colors(status_code)
+
+
+def _task_id_of(row: Optional[Dict[str, Any]]) -> Optional[int]:
+    """카드·목록 행의 ShotGrid Task id (없거나 이상하면 None)."""
+    if not row:
+        return None
+    try:
+        tid = int(row.get("task_id") or 0)
+    except (TypeError, ValueError):
+        return None
+    return tid if tid > 0 else None
+
+
+def _status_swatch_icon(code: str) -> QIcon:
+    """상태 목록 줄 앞의 작은 색 네모(카드·위쪽 상태 버튼과 같은 앱 색)."""
+    bg, _fg = theme.task_status_badge_colors(code)
+    pm = QPixmap(14, 14)
+    pm.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pm)
+    p.setPen(QPen(QColor(theme.BORDER), 1))
+    p.setBrush(QColor(bg))
+    p.drawRect(0, 0, 13, 13)
+    p.end()
+    return QIcon(pm)
 
 
 def _hex_to_rgba(bg_hex: str, alpha: float) -> str:
@@ -401,6 +443,125 @@ class _NoteCardFrame(QFrame):
         super().mousePressEvent(event)
 
 
+# 상태 칸 모습
+STATUS_VIEW_NORMAL = "normal"  # 내 태스크 — 눌러서 바꿀 수 있음
+STATUS_VIEW_LOCKED = "locked"  # 남의 태스크·나를 못 찾음 — 보기만
+STATUS_VIEW_BUSY = "busy"  # ShotGrid 에 쓰는 중
+STATUS_VIEW_DONE = "done"  # 방금 바뀜(잠깐)
+
+_STATUS_CELL_W = 76
+_STATUS_DONE_MS = 1200
+
+
+class _StatusCellButton(QPushButton):
+    """카드의 색깔 상태 칸. 누를 수 있는 버튼이지만 모양은 원래 상태 칸 그대로.
+
+    글자는 버튼 안의 QLabel 이 그리고, 그 글자들은 마우스를 통과시킨다
+    (카드가 자식 위젯에 거는 '누르면 카드 선택' 감시가 클릭을 가로채지 않게).
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("task_status_cell")
+        self.setFixedWidth(_STATUS_CELL_W)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 키보드로 실수로 누르지 않게
+        self._code = ""
+        self._mode = STATUS_VIEW_LOCKED
+        self._hover = False
+        self._busy_idx = 0
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(100)
+        self._busy_timer.timeout.connect(self._on_busy_tick)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 2)  # 테두리 2px 안쪽 → 글자 위치는 예전(6px)과 같음
+        lay.setSpacing(0)
+        self._hdr = QLabel("STATUS")
+        self._val = QLabel("—")
+        self._val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._val.setWordWrap(True)
+        self._sub = QLabel("")
+        self._sub.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        for lbl in (self._hdr, self._val, self._sub):
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._hdr)
+        lay.addWidget(self._val)
+        lay.addStretch(1)
+        lay.addWidget(self._sub)
+        self.setMinimumHeight(64)
+
+    # ── 바깥에서 쓰는 것 ──
+    def code(self) -> str:
+        return self._code
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_view(self, code: str, mode: str, tooltip: str = "") -> None:
+        self._code = (code or "").strip()
+        self._mode = mode
+        if mode == STATUS_VIEW_BUSY:
+            self._busy_timer.start()
+        else:
+            self._busy_timer.stop()
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor
+            if mode == STATUS_VIEW_NORMAL
+            else Qt.CursorShape.ArrowCursor
+        )
+        self.setToolTip(tooltip)
+        self._repaint()
+
+    # ── 안쪽 ──
+    def enterEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
+        self._hover = True
+        self._repaint()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:  # noqa: N802 (Qt override)
+        self._hover = False
+        self._repaint()
+        super().leaveEvent(event)
+
+    def _on_busy_tick(self) -> None:
+        self._busy_idx = (self._busy_idx + 1) % len(_SPINNER_FRAMES)
+        self._val.setText(_SPINNER_FRAMES[self._busy_idx])
+
+    def _repaint(self) -> None:
+        bg, fg = _status_cell_colors(self._code)
+        mode = self._mode
+        # 테두리는 늘 2px 로 두고 색만 바꾼다(나타날 때 옆 칸이 밀리지 않게)
+        border = "2px solid transparent"
+        if mode == STATUS_VIEW_DONE:
+            border = f"2px solid {theme.ACCENT}"
+        elif mode == STATUS_VIEW_NORMAL and self._hover:
+            border = f"2px solid {theme.TEXT}"
+        self.setStyleSheet(
+            f"QPushButton#task_status_cell {{ background-color: {bg}; border: {border}; "
+            # 폭은 스타일에서도 고정(전역 버튼 스타일의 min-width 가 칸 폭을 바꾸지 않게)
+            # 스타일의 폭은 테두리(2px×2)를 뺀 안쪽 폭
+            f"border-radius: 0px; padding: 0px; min-width: {_STATUS_CELL_W - 4}px; "
+            f"max-width: {_STATUS_CELL_W - 4}px; min-height: 0px; }}"
+        )
+        lbl_css = "border: none; background: transparent;"
+        self._hdr.setStyleSheet(f"color: {fg}; font-size: 10px; {lbl_css}")
+        self._val.setStyleSheet(f"color: {fg}; font-weight: bold; font-size: 13px; {lbl_css}")
+        self._sub.setStyleSheet(f"color: {fg}; font-size: 10px; {lbl_css}")
+        if mode == STATUS_VIEW_BUSY:
+            self._val.setText(_SPINNER_FRAMES[self._busy_idx])
+            self._sub.setText("바꾸는 중")
+            self._sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            return
+        self._sub.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
+        self._val.setText(self._code or "—")
+        if mode == STATUS_VIEW_DONE:
+            self._sub.setText("✓")
+        elif mode == STATUS_VIEW_NORMAL and self._hover:
+            self._sub.setText("▼ 바꾸기")
+        else:
+            self._sub.setText("")
+
+
 class _ShotCard(QFrame):
     """Single shot card widget inside the task list."""
 
@@ -411,12 +572,14 @@ class _ShotCard(QFrame):
         shot_builder_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         select_callback: Optional[Callable[["_ShotCard"], None]] = None,
         parent: Optional[QWidget] = None,
+        status_click_callback: Optional[Callable[["_ShotCard"], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.task_data = task_data
         self._publish_callback = publish_callback
         self._shot_builder_callback = shot_builder_callback
         self._select_callback = select_callback
+        self._status_click_callback = status_click_callback
         self._vlines: List[QFrame] = []
         self._vfx_expanded = False
         self.setObjectName("card")
@@ -554,28 +717,11 @@ class _ShotCard(QFrame):
 
         self._add_vline(lay)
 
-        # Status cell (full background color)
-        bg, fg = _status_cell_colors(status)
-        status_cell = QWidget()
-        status_cell.setFixedWidth(76)
-        status_cell.setStyleSheet(f"background-color: {bg}; border: none;")
-        st_lay = QVBoxLayout(status_cell)
-        st_lay.setContentsMargins(6, 6, 6, 6)
-        st_hdr = QLabel("STATUS")
-        st_hdr.setStyleSheet(
-            f"color: {fg}; font-size: 10px; border: none; background: transparent;"
-        )
-        st_val = QLabel((status or "—").strip() or "—")
-        st_val.setWordWrap(True)
-        st_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        st_val.setStyleSheet(
-            f"color: {fg}; font-weight: bold; font-size: 13px; border: none; "
-            "background: transparent;"
-        )
-        st_lay.addWidget(st_hdr)
-        st_lay.addWidget(st_val)
-        st_lay.addStretch()
-        lay.addWidget(status_cell, alignment=Qt.AlignmentFlag.AlignTop)
+        # Status cell (full background color) — 내 태스크면 눌러서 상태 바꾸기
+        self.status_cell = _StatusCellButton()
+        self.status_cell.set_view(status, STATUS_VIEW_LOCKED)
+        self.status_cell.clicked.connect(self._on_status_cell_clicked)
+        lay.addWidget(self.status_cell, alignment=Qt.AlignmentFlag.AlignTop)
 
         self._add_vline(lay)
 
@@ -671,6 +817,16 @@ class _ShotCard(QFrame):
 
         btn_col.addStretch()
         lay.addLayout(btn_col)
+
+    def _on_status_cell_clicked(self) -> None:
+        # 카드 다른 곳을 누를 때처럼 카드도 선택
+        if self._select_callback is not None:
+            self._select_callback(self)
+        if self.status_cell.mode() == STATUS_VIEW_NORMAL and self._status_click_callback:
+            self._status_click_callback(self)
+
+    def set_status_view(self, code: str, mode: str, tooltip: str = "") -> None:
+        self.status_cell.set_view(code, mode, tooltip)
 
     def _on_publish(self) -> None:
         if self._publish_callback is not None:
@@ -839,6 +995,10 @@ class MyTasksTab(QWidget):
         self._roster_total: int = 0
         self._roster_total_all: int = 0
         self._status_counts_sg: Dict[str, int] = {}
+        # 상태 칸에서 바꾸는 중인 태스크(목록을 새로 불러와도 다시 못 누르게)
+        self._status_inflight: Set[int] = set()
+        # 방금 바꾼 값과 시각 — 바꾸기 전에 시작된 조회가 늦게 와서 옛 값으로 덮지 않게
+        self._status_recent: Dict[int, Tuple[str, str, float]] = {}  # (새 값, 바꾸기 전 값, 시각)
         self._spinner_timer = QTimer(self)
         self._spinner_timer.setInterval(100)
         self._spinner_timer.timeout.connect(self._on_spinner_tick)
@@ -1897,6 +2057,7 @@ class MyTasksTab(QWidget):
             return
         self._me_sg_user = dict(user)
         self._apply_user_from_dict(user)
+        self._refresh_status_views()
 
     def _hide_user_autocomplete_combo(self) -> None:
         """조회 시작 등 — 비동기 검색 결과로 목록이 잠깐 뜨는 현상 방지."""
@@ -2346,9 +2507,10 @@ class MyTasksTab(QWidget):
         _add_btn("all", "ALL", n_all)
         for code in _STATUS_ORDER:
             cnt = counts.get(code, 0)
-            if cnt <= 0:
+            # 지금 걸러 보는 버튼은 0 이 돼도 남긴다(상태를 바꿔 숫자가 0 이 된 경우)
+            if cnt <= 0 and code != self._active_status:
                 continue
-            _add_btn(code, code.upper(), cnt)
+            _add_btn(code, code.upper(), max(0, cnt))
         self._update_status_button_styles()
 
     def _set_status_button_style(self, btn: QPushButton, code: str, is_active: bool) -> None:
@@ -2448,7 +2610,9 @@ class MyTasksTab(QWidget):
                 publish_callback=self._open_publish_dialog,
                 shot_builder_callback=self._open_shot_builder_dialog,
                 select_callback=self._on_shot_card_selected,
+                status_click_callback=self._on_card_status_clicked,
             )
+            self._apply_status_view(card)
             self._cards.append(card)
             self._card_layout.insertWidget(self._card_layout.count() - 1, card)
 
@@ -2519,6 +2683,301 @@ class MyTasksTab(QWidget):
                     continue
         elif not self._assignee_all_mode and self._last_shot_ids:
             self._load_notes(self._last_shot_ids, days_back=14)
+
+    # ── 상태 칸에서 상태 바꾸기 ─────────────────────────────────────
+
+    def _status_lock_reason(self, row: Dict[str, Any]) -> str:
+        """바꿀 수 없으면 그 이유(말풍선 글), 바꿀 수 있으면 빈 글. 내 태스크만 바꾼다."""
+        me = self._me_sg_user or {}
+        try:
+            me_id = int(me["id"])
+        except (KeyError, TypeError, ValueError):
+            return "이 PC 사용자를 ShotGrid 에서 찾지 못해 바꿀 수 없습니다."
+        if not human_user_matches_os_login(me):
+            # 비슷한 로그인이 잘못 잡혔을 수 있다 → 남의 이름으로 기록되지 않게 잠근다
+            return (
+                "이 PC 로그인 이름과 ShotGrid 계정("
+                f"{me.get('login') or '?'})이 정확히 같지 않아 바꿀 수 없습니다."
+            )
+        if _task_id_of(row) is None:
+            return "태스크 정보가 없어 바꿀 수 없습니다."
+        ids = row.get("task_assignee_ids")
+        if isinstance(ids, list):
+            mine = me_id in ids
+        elif self._assignee_all_mode:
+            mine = False
+        else:
+            # My Tasks 보기는 담당자 칸의 사람으로 조회한 목록이다
+            mine = self._user_id is not None and int(self._user_id) == me_id
+        return "" if mine else "내 태스크만 바꿀 수 있습니다."
+
+    def _apply_status_view(self, card: _ShotCard) -> None:
+        row = card.task_data
+        code = str(row.get("task_status") or "")
+        tid = _task_id_of(row)
+        if tid is not None and tid in self._status_inflight:
+            card.set_status_view(code, STATUS_VIEW_BUSY, "ShotGrid 에 바꾸는 중입니다.")
+            return
+        reason = self._status_lock_reason(row)
+        if reason:
+            card.set_status_view(code, STATUS_VIEW_LOCKED, reason)
+        else:
+            card.set_status_view(code, STATUS_VIEW_NORMAL, "눌러서 상태 바꾸기")
+
+    def _refresh_status_views(self) -> None:
+        for card in self._cards:
+            self._apply_status_view(card)
+
+    def _cards_for_task(self, task_id: int) -> List[_ShotCard]:
+        return [c for c in self._cards if _task_id_of(c.task_data) == task_id]
+
+    def _pick_status_from_menu(self, anchor: QWidget, current: str) -> Optional[str]:
+        """상태 칸 바로 아래에 한 줄 목록(20개)을 띄워 고른 코드. 안 고르면 None."""
+        menu = self._build_status_menu(current)
+        pos = anchor.mapToGlobal(QPoint(0, anchor.height()))
+        chosen = menu.exec(pos)
+        menu.deleteLater()
+        if chosen is None:
+            return None
+        code = str(chosen.data() or "").strip()
+        return code or None
+
+    def _build_status_menu(self, current: str) -> QMenu:
+        """상태 20개 한 줄 목록(ShotGrid 순서). 지금 상태 줄은 ✓ 표시·고를 수 없음."""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {theme.PANEL_BG}; color: {theme.TEXT}; "
+            f"border: 1px solid {theme.BORDER}; padding: 4px 0px; }}"
+            f"QMenu::item {{ padding: 5px 16px 5px 8px; }}"
+            f"QMenu::item:selected {{ background-color: {theme.ACCENT_PRESSED}; "
+            f"color: {theme.TEXT}; }}"
+            f"QMenu::item:disabled {{ color: {theme.TEXT_DIM}; }}"
+            f"QMenu::icon {{ padding-left: 8px; }}"
+        )
+        cur = (current or "").strip().lower()
+        for code, label in BELUCA_TASK_STATUS_PRESETS:
+            is_cur = code == cur
+            # 탭 뒤 글은 오른쪽 칸(설명)으로 줄 맞춰 그려진다
+            act = QAction(
+                _status_swatch_icon(code), f"{code}\t{'✓ 지금 상태' if is_cur else label}"
+            )
+            act.setParent(menu)
+            act.setData(code)
+            if is_cur:
+                act.setCheckable(True)
+                act.setChecked(True)
+                act.setEnabled(False)
+            menu.addAction(act)
+        return menu
+
+    def _on_card_status_clicked(self, card: _ShotCard) -> None:
+        row = card.task_data
+        tid = _task_id_of(row)
+        if tid is None or tid in self._status_inflight:
+            return
+        if self._status_lock_reason(row):
+            self._apply_status_view(card)
+            return
+        # 목록·확인 창이 떠 있는 사이 목록이 새로 불러와져 카드가 지워질 수 있다 →
+        # 필요한 값은 지금 복사해 두고, 창이 닫힌 뒤에는 카드를 건드리지 않는다.
+        ctx: Dict[str, Any] = {
+            "task_id": tid,
+            "old": str(row.get("task_status") or "").strip(),
+            "field": str(row.get("status_field") or "sg_status_list"),
+            "shot": str(row.get("shot_code") or ""),
+            "task": str(row.get("task_content") or ""),
+            "me": dict(self._me_sg_user or {}),
+            "thumb": None,
+        }
+        pm = card.thumb_label.pixmap()
+        if pm is not None and not pm.isNull():
+            ctx["thumb"] = QPixmap(pm)
+        new = self._pick_status_from_menu(card.status_cell, ctx["old"])
+        if not new or new.lower() == ctx["old"].lower() or tid in self._status_inflight:
+            return
+        ctx["new"] = new
+        if not self._confirm_status_change(ctx, warning=""):
+            return
+        if tid in self._status_inflight:
+            return
+        self._start_status_change(ctx, force=False)
+
+    def _confirm_status_change(self, ctx: Dict[str, Any], warning: str) -> bool:
+        return confirm_task_status_change(
+            self,
+            shot_code=ctx["shot"],
+            task_content=ctx["task"],
+            old_code=ctx["old"],
+            new_code=ctx["new"],
+            who=_format_human_user_display(ctx["me"]),
+            thumb=ctx.get("thumb"),
+            warning=warning,
+        )
+
+    def _start_status_change(self, ctx: Dict[str, Any], *, force: bool) -> None:
+        tid = int(ctx["task_id"])
+        self._status_inflight.add(tid)
+        for c in self._cards_for_task(tid):
+            self._apply_status_view(c)
+        me = ctx["me"]
+        me_id = int(me["id"])
+        login = str(me.get("login") or "").strip()
+        new, old, field = ctx["new"], ctx["old"], ctx["field"]
+
+        def _do() -> Dict[str, Any]:
+            return change_my_task_status(
+                tid,
+                new,
+                expected_old=old,
+                field_name=field,
+                me_user_id=me_id,
+                me_login=login,
+                force=force,
+            )
+
+        w = ShotGridWorker(_do)
+        w.finished.connect(lambda res, c=ctx: self._on_status_change_done(c, res))
+        w.error.connect(
+            lambda msg, c=ctx: self._on_status_change_done(
+                c, {"result": "error", "message": str(msg), "current": None}
+            )
+        )
+        w.start()
+        self._workers.append(w)
+
+    def _set_task_status_local(self, task_id: int, new_code: str) -> None:
+        """화면에 들고 있는 이 태스크의 상태를 바꾸고 위쪽 숫자를 맞춘다(전체 다시 그리지 않음)."""
+        new_code = (new_code or "").strip()
+        old_in_list: Optional[str] = None
+        for t in self._all_tasks:
+            if _task_id_of(t) == task_id:
+                if old_in_list is None:
+                    old_in_list = str(t.get("task_status") or "")
+                t["task_status"] = new_code
+        if self._shot_extra_task is not None and _task_id_of(self._shot_extra_task) == task_id:
+            self._shot_extra_task["task_status"] = new_code
+        for c in self._cards_for_task(task_id):
+            c.task_data["task_status"] = new_code
+        if old_in_list is None:
+            return  # 샷 검색으로 끼워 넣은 카드만 — 위쪽 숫자에는 안 들어 있다
+        o = old_in_list.strip().lower()
+        n = new_code.lower()
+        if o == n:
+            return
+        if self._assignee_all_mode and self._status_counts_sg:
+            if o and self._status_counts_sg.get(o, 0) > 0:
+                self._status_counts_sg[o] -= 1
+            if n:
+                self._status_counts_sg[n] = self._status_counts_sg.get(n, 0) + 1
+            if self._active_status not in ("", "all"):
+                # 걸러 보는 상태에서 빠지면 −1, 그 상태로 (되)돌아오면 +1
+                if o == self._active_status:
+                    self._roster_total = max(0, self._roster_total - 1)
+                elif n == self._active_status:
+                    self._roster_total += 1
+        self._build_status_buttons()
+
+    def _on_status_change_done(self, ctx: Dict[str, Any], res: object) -> None:
+        tid = int(ctx["task_id"])
+        self._status_inflight.discard(tid)
+        r = res if isinstance(res, dict) else {"result": "error", "message": "응답 형식 오류"}
+        result = str(r.get("result") or "error")
+        current = r.get("current")
+        label = f"{ctx['shot']} · {ctx['task']}".strip(" ·")
+
+        if result in (STATUS_CHANGE_OK, STATUS_CHANGE_ALREADY):
+            new = str(current or ctx["new"])
+            before = str(r.get("old") if r.get("old") is not None else ctx["old"])
+            self._status_recent[tid] = (new, before, time.monotonic())
+            self._set_task_status_local(tid, new)
+            for c in self._cards_for_task(tid):
+                c.set_status_view(new, STATUS_VIEW_DONE, "방금 바꿨습니다")
+            # 탭(self)에 묶어 두면 탭이 사라질 때 예약도 같이 취소된다
+            QTimer.singleShot(_STATUS_DONE_MS, self, lambda t=tid: self._end_done_flash(t))
+            if result == STATUS_CHANGE_OK:
+                msg = f"{label} 상태를 {r.get('old') or '(빈 값)'} → {new} 로 바꿨습니다"
+            else:
+                msg = f"{label} 은(는) 이미 {new} 상태였습니다"
+            self._loading_label.setText(msg)
+            logger.info("my tasks status change: task=%s %s (%s)", tid, result, new)
+            return
+
+        if current is not None:
+            self._set_task_status_local(tid, str(current))
+        for c in self._cards_for_task(tid):
+            self._apply_status_view(c)
+
+        if result == STATUS_CHANGE_CONFLICT:
+            now = str(current or "")
+            ctx2 = dict(ctx)
+            ctx2["old"] = now
+            warn = (
+                f"그사이 다른 사람이 상태를 {now or '(빈 값)'} 로 바꿨습니다. "
+                f"그래도 {ctx['new']} 로 바꿀까요?"
+            )
+            if now.lower() != str(ctx["new"]).lower() and self._confirm_status_change(
+                ctx2, warning=warn
+            ):
+                if tid not in self._status_inflight:
+                    # 무조건 덮어쓰지 않는다: 방금 보여 준 값(now) 그대로일 때만 쓰고,
+                    # 그사이 또 바뀌었으면 다시 충돌로 돌아와 한 번 더 묻는다.
+                    self._start_status_change(ctx2, force=False)
+            return
+
+        if result == STATUS_CHANGE_NOT_MINE:
+            for t in self._all_tasks:
+                if _task_id_of(t) == tid:
+                    t["task_assignee_ids"] = []
+            for c in self._cards_for_task(tid):
+                c.task_data["task_assignee_ids"] = []
+                self._apply_status_view(c)
+            QMessageBox.information(
+                self,
+                "상태 바꾸기",
+                f"{label}\nShotGrid 에서 보니 내 태스크가 아니어서 바꾸지 않았습니다.\n"
+                "(담당자가 바뀌었을 수 있습니다. 조회를 다시 눌러 보세요.)",
+            )
+            return
+
+        msg = str(r.get("message") or "알 수 없는 오류")
+        extra = f"\n\nShotGrid 의 지금 상태: {current or '(빈 값)'}" if current is not None else ""
+        logger.warning("my tasks status change failed: task=%s: %s", tid, msg)
+        QMessageBox.warning(self, "상태를 바꾸지 못했습니다", f"{label}\n{msg}{extra}")
+
+    def _end_done_flash(self, task_id: int) -> None:
+        for c in self._cards_for_task(task_id):
+            if c.status_cell.mode() == STATUS_VIEW_DONE:
+                self._apply_status_view(c)
+
+    def _apply_recent_status_overrides(self, tasks: List[Dict[str, Any]]) -> None:
+        """바꾸기 직전에 시작된 조회가 늦게 와서 옛 값을 들고 와도 방금 바꾼 값으로 맞춘다.
+
+        들어온 값이 **바꾸기 전 값** 그대로일 때만 맞춘다(늦게 온 옛 조회). 새 값이면 이미
+        반영된 것이고, 다른 값이면 그 뒤에 다른 사람이 바꾼 것이라 서버 값을 그대로 둔다.
+        """
+        if not self._status_recent:
+            return
+        now = time.monotonic()
+        for k in [k for k, (_n, _o, ts) in self._status_recent.items() if now - ts > 120.0]:
+            del self._status_recent[k]
+        fix_counts = self._assignee_all_mode and bool(self._status_counts_sg)
+        for t in tasks:
+            tid = _task_id_of(t)
+            if tid is None or tid not in self._status_recent:
+                continue
+            new, before, _ts = self._status_recent[tid]
+            got = str(t.get("task_status") or "").strip().lower()
+            if got != before.strip().lower() or got == new.strip().lower():
+                del self._status_recent[tid]
+                continue
+            t["task_status"] = new
+            if fix_counts:
+                # 같이 온 서버 숫자도 옛 조회 기준이라 이 한 건만큼 맞춘다
+                if got and self._status_counts_sg.get(got, 0) > 0:
+                    self._status_counts_sg[got] -= 1
+                n = new.strip().lower()
+                if n:
+                    self._status_counts_sg[n] = self._status_counts_sg.get(n, 0) + 1
 
     def _apply_cached_version_to_card(self, card: _ShotCard) -> None:
         k = _version_cache_key(card.task_data)
@@ -2632,6 +3091,7 @@ class MyTasksTab(QWidget):
             self._roster_total = 0
             self._roster_total_all = 0
 
+        self._apply_recent_status_overrides(tasks)
         self._all_tasks = tasks
         self._reset_notes_header_to_default()
         self._version_cache.clear()

@@ -65,8 +65,8 @@ def search_human_users(sg: Any, query: str, limit: int = 15) -> List[Dict[str, A
     return results
 
 
-def guess_human_user_for_me(sg: Any, *, limit: int = 8) -> Optional[Dict[str, Any]]:
-    """Guess the current OS user's HumanUser by login / USERNAME."""
+def _os_login_candidates() -> List[str]:
+    """이 PC 의 로그인 이름 후보(소문자). os.getlogin → USERNAME/USER 순."""
     candidates: List[str] = []
     try:
         candidates.append(os.getlogin().strip().lower())
@@ -75,6 +75,27 @@ def guess_human_user_for_me(sg: Any, *, limit: int = 8) -> Optional[Dict[str, An
     env_u = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip().lower()
     if env_u:
         candidates.append(env_u)
+    return [c for c in candidates if c]
+
+
+def human_user_matches_os_login(user: Optional[Dict[str, Any]]) -> bool:
+    """이 HumanUser 가 이 PC 사용자와 **정확히** 같은 사람인지.
+
+    `guess_human_user_for_me` 는 '들어 있음' 검색의 첫 결과라 비슷한 로그인(jkim → ajkim)이
+    잡힐 수 있다. 그 사람 이름으로 ShotGrid 에 쓰는 기능은 이 함수로 한 번 더 확인한다.
+    로그인 전체, 또는 로그인·이메일의 @ 앞부분이 PC 로그인 이름과 같아야 한다.
+    """
+    if not isinstance(user, dict):
+        return False
+    login = str(user.get("login") or "").strip().lower()
+    email = str(user.get("email") or "").strip().lower()
+    names = {login, login.split("@", 1)[0], email.split("@", 1)[0]} - {""}
+    return any(c in names for c in _os_login_candidates())
+
+
+def guess_human_user_for_me(sg: Any, *, limit: int = 8) -> Optional[Dict[str, Any]]:
+    """Guess the current OS user's HumanUser by login / USERNAME."""
+    candidates = _os_login_candidates()
 
     seen: set[str] = set()
     for c in candidates:

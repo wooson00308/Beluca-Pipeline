@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from bpe.core.logging import get_logger
+from bpe.shotgrid.errors import ShotGridError
 from bpe.shotgrid.shots import detect_shot_tags_field, shot_tag_strings_from_task_row
 
 logger = get_logger("shotgrid.tasks")
@@ -267,6 +268,172 @@ def update_task_status(
         return {}
     fn = (field_name or "").strip() or "sg_status_list"
     return sg.update("Task", int(task_id), {fn: status_value})
+
+
+def human_assignee_ids(raw: Any) -> List[int]:
+    """``task_assignees`` 값에서 사람(HumanUser) id 만 뽑는다. Group 등은 뺀다."""
+    out: List[int] = []
+    if not isinstance(raw, list):
+        return out
+    for a in raw:
+        if not isinstance(a, dict):
+            continue
+        if str(a.get("type") or "").lower() != "humanuser":
+            continue
+        try:
+            out.append(int(a["id"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _norm_status(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+# change_task_status_checked 의 결과 종류
+STATUS_CHANGE_OK = "ok"
+STATUS_CHANGE_ALREADY = "already"
+STATUS_CHANGE_CONFLICT = "conflict"
+STATUS_CHANGE_NOT_MINE = "not_mine"
+
+
+def change_task_status_checked(
+    sg: Any,
+    task_id: int,
+    new_code: str,
+    *,
+    expected_old: str,
+    field_name: Optional[str],
+    me_user_id: int,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """My Tasks 상태 칸에서 고른 상태로 Task 상태를 바꾼다 — 쓰기 직전에 다시 확인한다.
+
+    1. ``new_code`` 가 회사 상태 20개(``BELUCA_TASK_STATUS_PRESETS``) 밖이면 거절.
+    2. ShotGrid 에서 지금 값과 담당자를 다시 읽는다.
+    3. 내가(``me_user_id``) 담당자가 아니면 쓰지 않는다 → ``not_mine``.
+    4. 이미 고른 값이면 쓰지 않는다 → ``already``.
+    5. 화면에서 본 값(``expected_old``)과 지금 값이 다르면(그사이 누가 바꿈) ``force`` 가
+       아닐 때 쓰지 않는다 → ``conflict``.
+    6. 아니면 바꾼다 → ``ok``.
+
+    돌려주는 dict: ``result``, ``current``(ShotGrid 의 지금 값 — ok 면 새 값), ``old``.
+    """
+    code = (new_code or "").strip()
+    valid = {c for c, _ in BELUCA_TASK_STATUS_PRESETS}
+    if code not in valid:
+        raise ShotGridError(f"알 수 없는 상태 코드입니다: {code or '(빈 값)'}")
+    fn = (field_name or "").strip() or "sg_status_list"
+    tid = int(task_id)
+    row = sg.find_one("Task", [["id", "is", tid]], [fn, "task_assignees"])
+    if not row:
+        raise ShotGridError(f"ShotGrid 에서 태스크를 찾지 못했습니다 (id {tid}).")
+    current_raw = str(row.get(fn) or "").strip()
+    base: Dict[str, Any] = {"task_id": tid, "old": current_raw, "current": current_raw}
+    if int(me_user_id) not in human_assignee_ids(row.get("task_assignees")):
+        return {**base, "result": STATUS_CHANGE_NOT_MINE}
+    if _norm_status(current_raw) == _norm_status(code):
+        return {**base, "result": STATUS_CHANGE_ALREADY}
+    if not force and _norm_status(current_raw) != _norm_status(expected_old):
+        return {**base, "result": STATUS_CHANGE_CONFLICT}
+    update_task_status(sg, tid, code, field_name=fn)
+    logger.info("task status changed: task=%s %s -> %s", tid, current_raw or "(빈 값)", code)
+    return {**base, "result": STATUS_CHANGE_OK, "current": code}
+
+
+def read_task_status(sg: Any, task_id: int, field_name: Optional[str]) -> str:
+    """Task 상태의 지금 값(실패 뒤 실제 값을 다시 맞출 때)."""
+    fn = (field_name or "").strip() or "sg_status_list"
+    row = sg.find_one("Task", [["id", "is", int(task_id)]], [fn])
+    return str((row or {}).get(fn) or "").strip()
+
+
+STATUS_CHANGE_ERROR = "error"
+# 상태 하나 바꾸는 데 오래 기다리지 않는다(기본 연결은 업로드용이라 12분까지 기다림)
+_STATUS_CHANGE_TIMEOUT_SECS = 30.0
+
+
+def _friendly_status_error(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    low = msg.lower()
+    if "permission" in low or "not allowed" in low or ("access" in low and "denied" in low):
+        return "ShotGrid 권한이 없어 바꾸지 못했습니다."
+    if "timed out" in low or "timeout" in low:
+        return "ShotGrid 응답이 늦어 끝까지 확인하지 못했습니다."
+    if isinstance(exc, ShotGridError) and msg:
+        return msg
+    return f"ShotGrid 오류: {msg}" if msg else "ShotGrid 오류"
+
+
+def change_my_task_status(
+    task_id: int,
+    new_code: str,
+    *,
+    expected_old: str,
+    field_name: Optional[str],
+    me_user_id: int,
+    me_login: str,
+    force: bool = False,
+    sg: Any = None,
+) -> Dict[str, Any]:
+    """My Tasks 상태 칸 — 본인 이름(``me_login``)으로 접속해 :func:`change_task_status_checked`.
+
+    공용 계정으로 대신 쓰는 길은 없다. 로그인 이름이 없으면 쓰지 않고 오류로 돌려준다.
+    오류(권한·응답 지연 등)는 예외 대신 ``result="error"`` 로 돌려주고, 실제로는 바뀌었을 수
+    있으므로 지금 값을 한 번 더 읽어 ``current`` 에 넣는다(못 읽으면 None).
+    ``sg`` 는 시험용 — 주면 그 연결을 그대로 쓴다.
+    """
+    tid = int(task_id)
+    if sg is None:
+        login = (me_login or "").strip()
+        if not login:
+            return {
+                "task_id": tid,
+                "result": STATUS_CHANGE_ERROR,
+                "message": "ShotGrid 로그인 이름을 몰라 본인 이름으로 기록할 수 없습니다.",
+                "current": None,
+            }
+        from bpe.shotgrid.client import get_shotgun_for_version_mutation
+
+        try:
+            sg = get_shotgun_for_version_mutation(login)
+            sg.config.timeout_secs = _STATUS_CHANGE_TIMEOUT_SECS
+            # shotgun_api3 는 연결을 처음 만들 때(생성자 안 info 호출) 그때의 제한 시간으로
+            # HTTP 연결을 박아 둔다. 닫아 두면 다음 요청 때 위 30초로 새로 만든다.
+            close = getattr(sg, "close", None)
+            if callable(close):
+                close()
+        except Exception as e:
+            return {
+                "task_id": tid,
+                "result": STATUS_CHANGE_ERROR,
+                "message": _friendly_status_error(e),
+                "current": None,
+            }
+    try:
+        return change_task_status_checked(
+            sg,
+            tid,
+            new_code,
+            expected_old=expected_old,
+            field_name=field_name,
+            me_user_id=me_user_id,
+            force=force,
+        )
+    except Exception as e:
+        logger.warning("task status change failed: task=%s -> %s: %s", tid, new_code, e)
+        current: Optional[str] = None
+        try:
+            current = read_task_status(sg, tid, field_name)
+        except Exception as e2:
+            logger.debug("task status re-read failed: task=%s: %s", tid, e2)
+        return {
+            "task_id": tid,
+            "result": STATUS_CHANGE_ERROR,
+            "message": _friendly_status_error(e),
+            "current": current,
+        }
 
 
 def detect_task_status_field(sg: Any) -> Optional[str]:
@@ -532,6 +699,10 @@ def _my_tasks_dict_from_task_row(
         "project_folder": (proj_code or proj_name).strip(),
         "latest_version_code": latest_ver,
         "shot_tags": stags,
+        # 상태 칸 "내 태스크" 판정용 — 조회에 task_assignees 가 없었으면 None(판정 불가)
+        "task_assignee_ids": (
+            human_assignee_ids(t.get("task_assignees")) if "task_assignees" in t else None
+        ),
     }
 
 
@@ -984,6 +1155,7 @@ def fetch_representative_my_tasks_row_for_project_shot(
             "content",
             status_fn,
             due_read_col,
+            "task_assignees",
             "project",
             "entity",
             "entity.Shot.code",
