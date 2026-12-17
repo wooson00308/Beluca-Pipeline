@@ -88,6 +88,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: .\scripts\fetch_ffmpeg_windows.ps1
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Build with PyInstaller
         run: pyinstaller installer/bpe.spec
