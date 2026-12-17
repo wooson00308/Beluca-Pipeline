@@ -216,6 +216,10 @@ def _match_single_clause(entity: Dict[str, Any], field: Any, op: Any, value: Any
         if isinstance(value, dict) and isinstance(ev, dict):
             return ev.get("type") == value.get("type") and ev.get("id") == value.get("id")
         return ev == value
+    if op_lower == "is_not":
+        if value is None:
+            return ev not in (None, [], "")
+        return not _match_single_clause(entity, field, "is", value)
     if op_lower == "in":
         if field == "note_links" and isinstance(ev, list) and isinstance(value, list):
             for req in value:

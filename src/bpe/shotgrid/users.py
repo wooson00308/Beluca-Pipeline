@@ -109,37 +109,21 @@ def guess_human_user_for_me(sg: Any, *, limit: int = 8) -> Optional[Dict[str, An
 def list_project_assignees(sg: Any, project_id: int) -> List[Dict[str, Any]]:
     """HumanUsers who have at least one Task on the given Project (deduped, name sort).
 
-    Tries ShotGrid relation filter first; falls back to scanning Tasks if needed.
+    담당자가 걸린 Task 만 개수 제한 없이 읽는다 — 앞 일부만 읽으면 최근 Task 에만 배정된
+    사람(새로 온 사람)이 빠진다(MMK_028: Task 17,401개).
     """
     pid = int(project_id)
     proj_ref = {"type": "Project", "id": pid}
     fields = ["id", "name", "login", "email"]
-    users: List[Dict[str, Any]] = []
-    try:
-        users = list(
-            sg.find(
-                "HumanUser",
-                [["tasks.Task.project", "is", proj_ref]],
-                fields,
-                order=[{"field_name": "name", "direction": "asc"}],
-                limit=500,
-            )
-            or []
-        )
-    except Exception as exc:
-        logger.debug("list_project_assignees relation filter failed: %s", exc)
-        users = []
-    if users:
-        return _dedupe_users_by_id(users)
 
     seen: Dict[int, Dict[str, Any]] = {}
     try:
         tasks = list(
             sg.find(
                 "Task",
-                [["project", "is", proj_ref]],
+                [["project", "is", proj_ref], ["task_assignees", "is_not", None]],
                 ["task_assignees"],
-                limit=2000,
+                limit=0,
             )
             or []
         )
@@ -200,21 +184,4 @@ def list_project_assignees(sg: Any, project_id: int) -> List[Dict[str, Any]]:
     except Exception as exc:
         logger.debug("list_project_assignees hydrate users failed: %s", exc)
 
-    return out
-
-
-def _dedupe_users_by_id(users: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    seen: Dict[int, Dict[str, Any]] = {}
-    for u in users:
-        uid = u.get("id")
-        if uid is None:
-            continue
-        try:
-            iid = int(uid)
-        except (TypeError, ValueError):
-            continue
-        if iid not in seen:
-            seen[iid] = u
-    out = list(seen.values())
-    out.sort(key=lambda x: ((x.get("name") or "").lower(), (x.get("login") or "").lower()))
     return out
