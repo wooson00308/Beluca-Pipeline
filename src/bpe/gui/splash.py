@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import sys
-from typing import List
+from datetime import date
+from typing import Any, List, Optional
 
-from PySide6.QtCore import QRect, Qt, QTimer
+from PySide6.QtCore import QElapsedTimer, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QShowEvent
 from PySide6.QtWidgets import QWidget
 
 from bpe import __version__
+from bpe.core import seasonal_xmas
+from bpe.core.logging import get_logger
+
+logger = get_logger("gui.splash")
 
 # ── 상수 ─────────────────────────────────────────────────────────────
 W, H = 460, 280
@@ -65,6 +70,44 @@ class SplashScreen(QWidget):
 
         self._on_finished = None
 
+        # 크리스마스 장식 (12/20~12/26만). 기간 밖에는 아래 값이 None 이라 아무것도 하지 않는다
+        self._xmas_char: Optional[str] = None
+        self._xmas_paint: Any = None
+        self._xmas_clock = QElapsedTimer()
+        self._xmas_done_ms: Optional[int] = None
+        self._init_xmas()
+
+    def _init_xmas(self) -> None:
+        try:
+            if not seasonal_xmas.is_xmas_active(date.today()):
+                return
+            from bpe.gui.widgets.xmas_decor import paint_splash_decor
+
+            self._xmas_paint = paint_splash_decor
+            self._xmas_char = seasonal_xmas.session_character()
+            self._xmas_clock.start()
+        except Exception:  # 장식 실패가 앱 시작을 막지 않도록
+            logger.exception("크리스마스 시작 화면 장식 준비 실패 — 건너뜀")
+            self._xmas_char = None
+
+    def _paint_xmas(self, p: QPainter) -> None:
+        try:
+            ms = int(self._xmas_clock.elapsed())
+            act = None if self._xmas_done_ms is None else ms - self._xmas_done_ms
+            self._xmas_paint(
+                p,
+                self.font(),
+                ms,
+                self._prog,
+                self._dot_i,
+                self._xmas_char,
+                act,
+                self.devicePixelRatioF(),
+            )
+        except Exception:
+            logger.exception("크리스마스 시작 화면 장식 그리기 실패 — 끔")
+            self._xmas_char = None
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         if sys.platform != "win32":
@@ -97,6 +140,8 @@ class SplashScreen(QWidget):
             if self._prog >= 1.0:
                 self._phase = "hold"
                 self._hold_count = 0
+                if self._xmas_char is not None:
+                    self._xmas_done_ms = int(self._xmas_clock.elapsed())
 
         elif self._phase == "hold":
             self._hold_count += 1
@@ -206,5 +251,8 @@ class SplashScreen(QWidget):
         copy_text = "\u00a9 2025 BELUCA  |  All rights reserved"
         ctw = p.fontMetrics().horizontalAdvance(copy_text)
         p.drawText((W - ctw) // 2, H - 10, copy_text)
+
+        if self._xmas_char is not None:
+            self._paint_xmas(p)
 
         p.end()

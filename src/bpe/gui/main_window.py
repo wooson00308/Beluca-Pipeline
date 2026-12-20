@@ -29,6 +29,7 @@ from bpe.core import update_checker
 from bpe.core.logging import get_logger
 from bpe.gui import theme
 from bpe.gui.widgets.seasonal_mascot import add_chuseok_mascot
+from bpe.gui.widgets.xmas_decor import add_xmas_mascot
 
 logger = get_logger("main_window")
 
@@ -116,6 +117,8 @@ class MainWindow(QMainWindow):
 
         # 추석 장식 (9/22~9/26만 표시, 지나면 저절로 숨김) — 제거 시 이 줄만 빼면 됨
         self._chuseok_mascot = add_chuseok_mascot(central, sb, sb.indexOf(self._ver_label))
+        # 크리스마스 장식 (12/20~12/26만 표시, 지나면 저절로 숨김) — 제거 시 이 줄만 빼면 됨
+        self._xmas_mascot = add_xmas_mascot(central, sb, sb.indexOf(self._ver_label))
 
         self._switch_tab("my_tasks")
 
