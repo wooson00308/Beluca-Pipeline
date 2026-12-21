@@ -38,7 +38,6 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import QBoxLayout, QWidget
 
@@ -460,13 +459,10 @@ def add_xmas_mascot(
 
 # ── 시작 화면 ─────────────────────────────────────────────────────────
 _W, _H = _splash.W, _splash.H
-_BAR = QRect(30, 168, _W - 60, 12)  # splash.py 의 진행 막대 자리와 같다
-_BODY_PREFIX = ("deer", "santa", "snow_body", "snow_hat", "arms", "cookie", "twinkle")
-_SKIP_ON_BAR = ("ground", "plate")
-_FOOT_EXTRA = {"deer": 0, "santa": 0, "snowman": 1, "cookie": 2}  # 바닥까지 남는 칸
-_BODY_CENTER = {"deer": 8, "santa": 7, "snowman": 9, "cookie": 6}  # 몸 가운데 (칸)
-_SNOW_COUNT = 28
+_SNOW_COUNT = 10  # 12/21 사용자 결정: 옅은 눈 (모자 + 옅은 눈 판)
 _SPLASH_SEED = 11  # 눈 자리 (시안에서 확인한 값)
+_HAT_TILT_DEG = -15  # B 글자 모자를 왼쪽으로 기울여 쓴 각도 (12/21 사용자 요청)
+_HAT_SHIFT_X = -5  # 모자를 글자 가운데보다 왼쪽으로 옮기는 거리 (12/21 사용자 요청)
 
 # 시작 화면 글자 자리 (x, y, w, h). 눈이 글자 위에 티처럼 얹히지 않게 이 근처에서는 흐려진다.
 _TEXT_ZONES = (
@@ -506,51 +502,20 @@ def _snow_field(p: QPainter, ms: int, seed: int, count: int) -> None:
         p.drawEllipse(QPointF(x, y), size / 2, size / 2)
 
 
-def _snow_cap(p: QPainter, x0: int, x1: int, y: int, seed: int) -> None:
-    """막대 위에 쌓인 눈 (x0~x1)."""
-    if x1 - x0 < 4:
-        return
-    white = QColor(255, 255, 255, 235)
-    n = (x1 - x0) // 2
-    for i in range(n):
-        gx = x0 // 2 + i  # 막대 위 고정 자리 → 캐릭터가 지나가도 눈 모양이 흔들리지 않는다
-        wave = 2.6 + 1.5 * math.sin(gx / 6.5 + seed) + 0.9 * math.sin(gx / 2.3 + seed * 1.7)
-        up = int(max(1, min(5, round(wave), 1 + min(i, n - 1 - i))))
-        p.fillRect(QRect(x0 + i * 2, y - up, 2, up), white)
-
-
 def _letter_hat(p: QPainter, font: QFont, dpr: float) -> None:
     f = QFont(font)
     f.setPixelSize(22)
     f.setWeight(QFont.Weight.Bold)
     tight = QFontMetrics(f).tightBoundingRect("B")
     bx, top = 30 + tight.left(), 42 + tight.top()
-    pm = sprite_pixmap("letter_hat", dpr)
+    # 방울이 왼쪽으로 처지게 좌우를 뒤집고, 글자 윗변 가운데를 축으로 왼쪽으로 기울여 씌운다
+    pm = sprite_pixmap("letter_hat", dpr, mirror=True)
     w, h = _sprite_w("letter_hat"), len(sx.SPRITES["letter_hat"]) * _SCALE
-    # 챙의 그늘 줄만 글자 윗변에 걸치게 얹는다 (글자 윗부분을 가리지 않게)
-    x = int(round(bx + tight.width() * 0.5 - w / 2 - 4))
-    p.drawPixmap(QPoint(x, top - h + 2), pm)
-
-
-def _bulb(p: QPainter, bx: int, dot_y: int, color: str, lit: bool) -> None:
-    col = QColor(color)
-    p.setPen(Qt.PenStyle.NoPen)
-    if lit:
-        glow = QRadialGradient(QPointF(bx + 4, dot_y + 5), 11)
-        g0 = QColor(col)
-        g0.setAlpha(120)
-        g1 = QColor(col)
-        g1.setAlpha(0)
-        glow.setColorAt(0, g0)
-        glow.setColorAt(1, g1)
-        p.setBrush(glow)
-        p.drawEllipse(QPointF(bx + 4, dot_y + 5), 11, 11)
-    else:
-        col.setAlphaF(0.38)
-    p.setBrush(QColor(sx.SPLASH_SOCKET))
-    p.drawRect(QRectF(bx + 2.5, dot_y - 2, 3, 3))
-    p.setBrush(col)
-    p.drawEllipse(QRectF(bx, dot_y + 0.5, 8, 9))
+    p.save()
+    p.translate(QPointF(bx + tight.width() * 0.5 + _HAT_SHIFT_X, top + 1))
+    p.rotate(_HAT_TILT_DEG)
+    p.drawPixmap(QPoint(int(-w / 2) + 2, -h + 2), pm)
+    p.restore()
 
 
 def paint_splash_decor(
@@ -563,88 +528,21 @@ def paint_splash_decor(
     act: Optional[int],
     dpr: float = 1.0,
 ) -> None:
-    """시작 화면을 다 그린 바로 뒤에 덧그린다.
+    """시작 화면을 다 그린 바로 뒤에 덧그린다: B 글자 산타 모자와 옅게 내리는 눈.
 
-    ms: 시작 화면이 뜬 뒤 흐른 시간. prog: 진행률(0~1). dot_i: 아래 점 번호.
-    act: 막대가 다 찬 뒤 흐른 시간(아직이면 None).
+    ms: 시작 화면이 뜬 뒤 흐른 시간. 나머지 값(진행률·점 번호·캐릭터·끝난 뒤 시간)은
+    예전 판과 부르는 모양을 맞추려고 받기만 한다.
     """
-    seed = _SPLASH_SEED
+    del prog, dot_i, char, act
     clip = QPainterPath()
     clip.addRoundedRect(QRectF(0.5, 0.5, _W - 2, _H - 2), 8, 8)
     p.save()
     try:
         p.setClipPath(clip)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        bar = _BAR
-        head = bar.left() + int(bar.width() * prog)
-        done = act is not None
-
-        _snow_field(p, ms, seed, _SNOW_COUNT)
-
-        # 캐릭터는 소품까지 막대 위에 올라설 자리(46px)에서 기다렸다가 막대가 따라오면 달린다
+        _snow_field(p, ms, _SPLASH_SEED, _SNOW_COUNT)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        cx = max(bar.left() + 46, min(bar.right() - 12, head))
-        _snow_cap(p, cx + 14, bar.right() - 2, bar.top(), seed)  # 아직 안 채워진 막대 위 눈
         _letter_hat(p, font, dpr)
-
-        # 막대 위를 달리는 캐릭터 (달리는 쪽이 오른쪽이라 좌우를 뒤집어 그린다)
-        moving = head >= cx and not done
-        hop = -3 if moving and (ms // 110) % 2 == 0 else 0
-        lag = -2 if moving and ((ms - 70) // 110) % 2 == 0 else 0
-        if act is not None:  # 다 차면 한 번만 폴짝 (화면이 사라지기 전에 끝난다)
-            hop = round(sx.arc(act, 0, 320, 10))
-        foot = bar.top() + 2 + _FOOT_EXTRA[char] * _SCALE
-        gx = cx - (60 - _BODY_CENTER[char] * _SCALE)
-        gy = foot - 64
-        p.fillRect(QRect(cx - 12, bar.top() - 1, 24, 2), QColor(0, 0, 0, 60))
-        for k in range(4):  # 지나온 자리에 뒤로 튀는 눈가루
-            tx = cx - 58 - k * 9
-            if tx > bar.left() + 2 and moving:
-                ph = ((ms // 90) + k * 2) % 6
-                p.setOpacity(max(0.0, 0.9 - ph * 0.16))
-                p.fillRect(
-                    QRect(tx - ph, bar.top() - 3 - (ph * (5 - ph)) // 2 - (k % 2) * 2, 2, 2),
-                    QColor(sx.BUBBLE_SNOW),
-                )
-        p.setOpacity(1.0)
-        draws = [d for d in sx.scene(char, ms, None, _SCALE)["draws"] if d[0] not in _SKIP_ON_BAR]  # type: ignore[union-attr]
-        for body_pass in (False, True):  # 소품 먼저, 몸은 그 위에
-            for name, x, y in draws:
-                if name.startswith(_BODY_PREFIX) != body_pass:
-                    continue
-                dy = hop if body_pass else lag
-                p.drawPixmap(
-                    QPoint(gx + 60 - x - _sprite_w(name), gy + 20 + y + dy),
-                    sprite_pixmap(name, dpr, mirror=True),
-                )
-
-        # 아래 점 4개 → 전구
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        dot_y = _H - 38
-        p.fillRect(QRect(_W // 2 - 32, dot_y - 6, 72, 22), _splash.BG)
-        wire = QPen(QColor(sx.SPLASH_WIRE))
-        wire.setWidthF(1.2)
-        p.setPen(wire)
-        p.drawLine(_W // 2 - 30, dot_y - 2, _W // 2 + 38, dot_y - 2)
-        active = dot_i // 4
-        for i in range(4):
-            _bulb(p, _W // 2 - 24 + i * 16, dot_y, sx.SPLASH_BULB_COLORS[i], i == active or done)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-
-        # 다 차면 별·조각이 튄다 (첫 묶음만)
-        if act is not None:
-            for part in sx.burst(char, seed, _SCALE):
-                if part[5] > 100:
-                    continue
-                hit = sx.particle_at(part, act + part[5], _SCALE)
-                if hit:
-                    name, x, y, alpha = hit
-                    p.setOpacity(alpha)
-                    p.drawPixmap(
-                        QPoint(gx + 60 - x - _sprite_w(name), gy + 20 + y),
-                        sprite_pixmap(name, dpr),
-                    )
-            p.setOpacity(1.0)
     finally:
         p.restore()
 

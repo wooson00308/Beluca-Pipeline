@@ -322,30 +322,18 @@ SPRITES: Dict[str, Rows] = {
 }
 
 # ── 대사 ──────────────────────────────────────────────────────────────
-GREET_COMMON: Tuple[str, ...] = (
+GREET_COMMON: Tuple[str, ...] = (  # 12/21 사용자 결정: 연말·크리스마스 인사만
     "메리 크리스마스!",
     "따뜻한 연말 보내세요",
-    "올 한 해 정말 수고 많으셨어요",
-    "연말 마감, 조금만 더 힘내요!",
-    "렌더 걸어 두고 케이크 한 조각 어때요?",
-    "새해엔 리테이크 없이 한 번에 통과!",
-    "내년에도 같이 좋은 그림 만들어요",
-    "감기 조심하세요, 따뜻하게 입고요",
+    "올 한 해 수고 많으셨어요",
+    "행복한 크리스마스 보내세요",
+    "새해 복 많이 받으세요",
+    "즐거운 성탄절 보내세요",
+    "연말 잘 마무리하세요",
+    "내년에도 잘 부탁드려요",
 )
-GREET_BY_CHAR: Dict[str, Tuple[str, ...]] = {
-    "deer": ("제 코 반짝이는 거 보셨어요?", "썰매 끌 준비 끝!", "오늘 밤 하늘길 안 막히길"),
-    "santa": (
-        "올해 착한 어른이었죠? 선물 받아요!",
-        "자루 속은 비밀이에요",
-        "굴뚝 대신 사이드바로 왔어요",
-    ),
-    "snowman": (
-        "여기 따뜻해서 조금 녹을 것 같아요",
-        "눈 오면 같이 놀아요",
-        "당근 코, 오늘도 멀쩡해요",
-    ),
-    "cookie": ("저 먹으면 안 돼요!", "우유 옆이 제일 편해요", "오늘 하루도 바삭하게!"),
-}
+# 캐릭터만의 말 (12/21 사용자 요청: 쿠키는 자기 먹지 말라는 말만 남김)
+GREET_BY_CHAR: Dict[str, Tuple[str, ...]] = {"cookie": ("저 먹으면 안 돼요!",)}
 
 CHAR_KEYS: Tuple[str, ...] = ("deer", "santa", "snowman", "cookie")
 CHAR_PARTS: Dict[str, Tuple[str, ...]] = {
@@ -372,8 +360,8 @@ ACTION_MS: Dict[str, int] = {"deer": 900, "santa": 1150, "snowman": 900, "cookie
 
 
 def greetings_for(char: str) -> Tuple[str, ...]:
-    """그 캐릭터 대사와 공통 대사를 번갈아 섞은 순서."""
-    own, common = GREET_BY_CHAR[char], GREET_COMMON
+    """캐릭터를 누를 때 차례로 보여 줄 말. 캐릭터만의 말이 있으면 인사와 번갈아 섞는다."""
+    own, common = GREET_BY_CHAR.get(char, ()), GREET_COMMON
     out: List[str] = []
     for i in range(max(len(own), len(common))):
         if i < len(own):
@@ -608,11 +596,6 @@ BUBBLE_BORDER = "#D24646"
 BUBBLE_TEXT = "#6E1E1E"
 BUBBLE_SNOW = "#FFFFFF"
 BUBBLE_SNOW_SHADE = "#CFE0F0"
-
-# 시작 화면 아래 전구 4개 색과 전선·소켓 색
-SPLASH_BULB_COLORS: Tuple[str, ...] = ("#E0483F", "#F5CF4A", "#49B36A", "#4D8FE0")
-SPLASH_WIRE = "#4a4a4d"
-SPLASH_SOCKET = "#6a6a6e"
 
 # 등장 방식: (이름, 길이 ms, 키프레임[(진행률, 가로배율, 세로배율, 위아래 px, 회전°, 불투명도)])
 Frame = Tuple[float, float, float, float, float, float]

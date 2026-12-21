@@ -30,7 +30,6 @@ def test_sprites_are_rectangular_and_use_known_colors() -> None:
 def test_character_tables_cover_all_four() -> None:
     assert sx.CHAR_KEYS == ("deer", "santa", "snowman", "cookie")
     for table in (
-        sx.GREET_BY_CHAR,
         sx.CHAR_PARTS,
         sx.CHAR_BURST_AT,
         sx.CHAR_BURST_SIDES,
@@ -64,11 +63,15 @@ def test_scene_returns_to_idle_after_action(char: str) -> None:
 
 
 @pytest.mark.parametrize("char", sx.CHAR_KEYS)
-def test_greetings_mix_own_and_common_without_repeats(char: str) -> None:
+def test_greetings_are_plain_year_end_lines(char: str) -> None:
     greets = sx.greetings_for(char)
-    assert len(greets) == len(set(greets)) == len(sx.GREET_COMMON) + len(sx.GREET_BY_CHAR[char])
-    assert greets[0] == sx.GREET_BY_CHAR[char][0]
-    assert greets[1] == sx.GREET_COMMON[0]
+    assert len(greets) == len(set(greets))
+    assert set(sx.GREET_COMMON) <= set(greets)
+    if char == "cookie":
+        assert greets[:2] == ("저 먹으면 안 돼요!", "메리 크리스마스!")
+        assert len(greets) == 9
+    else:
+        assert greets == sx.GREET_COMMON
 
 
 def test_session_character_is_picked_once(monkeypatch: pytest.MonkeyPatch) -> None:
